@@ -437,6 +437,9 @@ body.oled .gp-hero::after{background:linear-gradient(180deg,rgba(0,0,0,.45) 0%,r
 /* The crash window: what players found for this crash, and the note before Go Back. */
 .known-fix{display:flex;flex-direction:column;gap:4px;margin:2px 0 12px;padding:12px 14px;border-radius:12px;background:rgba(62,224,143,.1);border:1px solid rgba(62,224,143,.4);font-size:14px;line-height:1.45}
 .known-fix b{color:#3ee08f;font-size:13px}
+/* A game whose developer takes no crash reports from launchers: said in red, nothing to send. */
+.known-fix.no-reports{background:color-mix(in srgb,var(--bad) 10%,transparent);border-color:color-mix(in srgb,var(--bad) 45%,transparent)}
+.known-fix.no-reports b{color:var(--bad)}
 body.light .known-fix b{color:#127a45}
 .go-back-note{margin:0 0 10px;padding:10px 14px;border-radius:12px;background:rgba(245,184,61,.1);border:1px solid rgba(245,184,61,.38);font-size:14px}
 .gp-note.held .btn{align-self:flex-start;margin-top:6px}
@@ -1230,7 +1233,6 @@ body.first-run #app{display:none}
 .oob-box{width:min(720px,100%);display:flex;flex-direction:column;gap:10px;padding:18px;border-radius:22px;background:rgba(15,24,41,.75);border:1px solid var(--line);text-align:left}
 .oob-box.rows{padding:6px 22px}
 .oob-dir{display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:14px;background:var(--fill)}
-.oob-dir svg{color:var(--cyan);flex:none}
 .oob-dir span{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600;font-size:14px}
 .oob-dir.big{padding:14px 16px}
 .oob-add{align-self:center}
@@ -1366,6 +1368,28 @@ body.isl-on .set-nav{max-height:calc(100vh - 248px)}
 .set-foot{margin:4px 0 16px}
 .set-tip{margin:0;color:var(--dim);font-size:13.5px}
 .set-row .k b.path,.set-row .k span.path{font-family:ui-monospace,Consolas,monospace;font-weight:600;font-size:13.5px;overflow-wrap:anywhere}
+/* Settings' lists of folders (pathGroup in app.js): a note under the heading, one row per folder,
+   and the way to add one as the list's last row. */
+.pl .pl-note{margin:-4px 0 2px;color:var(--muted);font-size:14px}
+.pl .pl-foot{margin:0;color:var(--muted);font-size:14px}
+.pl-row{display:flex;align-items:center;gap:14px;padding:14px 0;border-bottom:1px solid var(--line)}
+.pl-k{flex:1 1 0;min-width:0;display:flex;flex-direction:column;gap:3px}
+.pl-p{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;min-width:0}
+.pl .path{min-width:0;font-family:ui-monospace,Consolas,monospace;font-weight:600;font-size:13.5px;overflow-wrap:anywhere}
+.pl-m{font-size:13px;color:var(--dim)}
+.tag.pl-def{flex:none;height:20px;padding:0 7px;border-radius:6px;font-size:11px;color:var(--cyan);background:rgba(52,242,232,.08);border-color:rgba(52,242,232,.3)}
+.pl-row .acts{flex:none;margin-left:auto;gap:6px}
+.pl-empty{margin:0;padding:16px 0;color:var(--muted);border-bottom:1px solid var(--line)}
+.pl-addrow{display:flex;flex-wrap:wrap;gap:8px;padding:14px 0 16px}
+.btn.pl-dash{flex:1 1 220px;justify-content:flex-start;background:transparent;border:1px dashed var(--line3);color:var(--muted)}
+.btn.pl-dash:hover,.btn.pl-dash:focus-visible{border-color:var(--cyan);color:var(--ink);background:var(--fill)}
+/* A row's buttons show while it's pointed at or has focus, so the list reads as paths. Hidden, they
+   can't be clicked (a tap on an empty-looking spot never removes a folder); they still take focus.
+   Always shown with any touch screen, with a controller in use, and in Big Picture. */
+.pl-row .acts{opacity:0;pointer-events:none;transition:opacity .15s}
+.pl-row:hover .acts,.pl-row:focus-within .acts{opacity:1;pointer-events:auto}
+@media (hover:none),(any-pointer:coarse){.pl-row .acts{opacity:1;pointer-events:auto}}
+body.pad-nav .pl-row .acts,body.tv-on .pl-row .acts{opacity:1;pointer-events:auto}
 @media (max-width:1100px){.set-wrap{grid-template-columns:200px minmax(0,1fr);gap:22px}}
 
 /* ===== 0.8: developer tools ===== */
@@ -1457,9 +1481,15 @@ body.away .slide>.bg,body.unfocused .slide>.bg{transition:none}
 .acc-btn .pf-av{--avbg:var(--side)}
 body.light .acc-btn .pf-av{--track:rgba(11,18,32,.16)}
 .acc-btn.has-card .lbl{min-width:0;overflow:hidden;text-overflow:ellipsis}
-.acc-lv{flex:none;margin-left:auto;margin-right:12px;min-width:26px;height:22px;box-sizing:border-box;padding:0 6px;border-radius:var(--r-s);display:inline-grid;place-items:center;font:800 12px/1 Archivo,sans-serif;font-variant-numeric:tabular-nums;color:#FFC857;border:1px solid rgba(255,200,87,.4);background:rgba(255,200,87,.1)}
-.side:is(.mini,.auto) .acc-lv{opacity:0;pointer-events:none}
-body.light .acc-lv{color:#7A5200;border-color:rgba(122,82,0,.35);background:rgba(255,200,87,.28)}
+.acc-id{display:flex;flex-direction:column;gap:5px;min-width:0;line-height:1}
+.acc-name{overflow:hidden;text-overflow:ellipsis}
+.acc-lv{display:flex;align-items:center;gap:7px;margin-right:16px}
+.acc-lv b{flex:none;font:800 10.5px/1 Archivo,sans-serif;letter-spacing:.03em;font-variant-numeric:tabular-nums;color:#FFC857}
+.acc-lv i{flex:none;width:84px;height:3px;border-radius:2px;background:rgba(244,248,252,.14);overflow:hidden}
+.acc-lv i::before{content:"";display:block;width:var(--p,0%);height:100%;background:#FFC857}
+body.light .acc-lv b{color:#8A5D00}
+body.light .acc-lv i{background:rgba(11,18,32,.14)}
+body.light .acc-lv i::before{background:#D9A21B}
 /* A page's own buttons on a card (Share My Card): light on the card's dark, in both themes. */
 .pf-acts{flex:none;display:grid;gap:8px}
 .pf-hero .btn{color:#F4F8FC;background:rgba(244,248,252,.08);border-color:rgba(244,248,252,.24)}
@@ -1504,6 +1534,10 @@ body.light .acc-lv{color:#7A5200;border-color:rgba(122,82,0,.35);background:rgba
 .pick-two{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:6px 0 4px}
 .pick-card{display:flex;flex-direction:column;gap:3px;padding:14px 16px;border-radius:14px;background:var(--fill2);border:1px solid var(--line)}
 .pick-card b{font-size:15px;margin-bottom:2px}.pick-card span{color:var(--muted);font-size:13px}
+/* A list of places to pick one (Create Console Folders): one per line; a place that can't be picked is dimmed. */
+.pick-list{display:grid;gap:10px;margin:6px 0 4px}
+.pick-list .pick-card b.path{font-family:ui-monospace,Consolas,monospace;font-size:13.5px;overflow-wrap:anywhere}
+.pick-card.off{opacity:.5}
 .oob-cloud svg{color:var(--cyan);stroke:currentColor}
 /* Cloud saves for every game? (account.js pickCloudAll), asked once after signing in. On top, this
    PC and any PC with the account between them, a save flowing along the dotted lines; then the two
@@ -3589,3 +3623,43 @@ button.achp-pl-row:hover{background:rgba(127,150,180,.07)}
 @media (max-width:1180px){.cz-cols{grid-template-columns:minmax(0,1fr)}.cz-left{position:static}}
 @media (max-width:760px){.cz-links{grid-template-columns:minmax(0,1fr)}}
 .cz-pickrow .achp-cov span{display:none}
+
+/* ---------- the announcement bar (announce.js) ---------- */
+/* The admin's message across the top: Solid Flag (all in its colour), Soft Tint (dark, washed with it,
+   a line under it) or Tag and Link (dark, a small tag in its colour). On the desktop it's in the page's
+   flow beside the window buttons, which sit over its right end; in Big Picture and the phone layout it
+   sits over the screen and those views start under it (--anh). */
+#anbar{flex:none;position:relative;z-index:19;display:flex;align-items:center;min-height:42px;padding:5px var(--anb-room,12px) 5px 16px;background:#121b2e;color:var(--ink);border-bottom:1px solid var(--line);font:600 14px/1.3 Figtree,system-ui,sans-serif;user-select:none}
+#anbar[hidden]{display:none}
+#anbar.anb-solid{background:var(--anb);color:var(--anb-ink);border-bottom-color:transparent}
+#anbar.anb-tint{background:linear-gradient(var(--anb-tint),var(--anb-tint)),#0B1220;color:#F4F8FC;border-bottom:2px solid var(--anb)}
+#anbar.anb-tag{background:#121b2e;color:#F4F8FC}
+.anb-in{flex:1;min-width:0;display:flex;align-items:center;gap:10px}
+.anb-ic{flex:none;width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
+.anb-tint .anb-ic,.anb-tag .anb-ic{color:var(--anb)}
+.anb-msg{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.anb-solid .anb-msg{font-weight:700}
+.anb-tag .anb-tag{flex:none;background:var(--anb);color:var(--anb-ink);border-radius:6px;padding:2px 8px;font-weight:800;font-size:11px;letter-spacing:.08em;text-transform:uppercase}
+.anb-btn{flex:none;font-weight:700;font-size:13px;border-radius:8px;padding:5px 12px;white-space:nowrap;transition:opacity .15s}
+.anb-btn:hover{opacity:.85}
+.anb-solid .anb-btn{color:var(--anb-ink);box-shadow:inset 0 0 0 1.5px var(--anb-ink)}
+.anb-tint .anb-btn{background:var(--anb);color:var(--anb-ink)}
+.anb-tag .anb-btn{color:var(--anb);padding:5px 4px}
+.anb-x{flex:none;width:30px;height:30px;border-radius:8px;display:grid;place-items:center;color:inherit;opacity:.75}
+.anb-x:hover{opacity:1;background:rgba(127,127,127,.18)}
+.anb-x svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round}
+#anbar button:focus-visible{outline:2px solid currentColor;outline-offset:2px}
+/* Desktop: the window buttons over a Solid Flag take its words' colour; the top bar's scrolled
+   background never paints over it. */
+body.anb-desk .topbar.solid{background:transparent;backdrop-filter:none;-webkit-backdrop-filter:none;border-bottom-color:transparent}
+body.anb-desk .win button:not(:hover){color:var(--anb-win,var(--muted))}
+/* Big Picture and the phone layout: a strip over everything, and the view under it. */
+body.anb-fixed #anbar{position:fixed;top:0;left:0;right:0;z-index:150;padding:calc(var(--anb-pt,0px) + 6px) 10px 6px 16px}
+body.anb-fixed #tv,body.anb-fixed #phone{top:var(--anh,0px)}
+#anbar.anb-tv{min-height:56px;font-size:19px;padding-left:28px;padding-right:20px}
+#anbar.anb-tv .anb-ic{width:24px;height:24px}
+#anbar.anb-tv .anb-btn{font-size:16px;padding:7px 16px}
+#anbar.anb-phone .anb-in{flex-wrap:wrap;gap:6px 10px}
+body.anb-fixed #anbar.anb-phone{padding-right:46px}
+#anbar.anb-phone .anb-msg{white-space:normal;flex:1 1 70%;font-size:13.5px;line-height:1.35}
+#anbar.anb-phone .anb-x{position:absolute;right:8px;top:calc(var(--anb-pt,0px) + 6px)}

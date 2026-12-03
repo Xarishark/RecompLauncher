@@ -10,16 +10,46 @@
   // A picture from the website: only out of its own media folder, through the picture cache.
   const pic = (u) => (/^(https:\/\/(www\.)?recomp(store|launcher)\.com)?\/media\/[A-Za-z0-9._\/%-]+$/.test(String(u || '')) ? media(String(u)) : '');
 
+  // Whether an animated ring may move. Not with Lighter Launcher (on by itself on handhelds, phones
+  // and TV boxes) or the system asking for less motion (body.lighter, body.still: see applyLighter),
+  // nor with the phone layout's Optimization Mode or Reduce Motion (.ph-lite, .ph-still). Then the
+  // ring's still picture shows instead.
+  function ringMoves() {
+    const d = typeof document === 'undefined' ? null : document;
+    const b = d && d.body && d.body.classList;
+    if (b && (b.contains('lighter') || b.contains('still'))) return false;
+    return !(d && typeof d.querySelector === 'function' && d.querySelector('.ph-lite, .ph-still'));
+  }
+  // Rings drawn this large or larger may move (a card, Customize, the leaderboard's top three).
+  // Smaller ones (the side menu, list rows) always show the still picture: they're on screen the
+  // whole time, often many at once, and too small for the movement to read.
+  const RING_MOVES_AT = 64;
+
   // The player's picture inside their ring. The ring fills with their level (the one everyone
-  // starts with), is one colour, two colours in quarters, or a picture frame around the face.
+  // starts with), is one colour, two colours in quarters, or a picture frame around the face. A
+  // picture frame can be animated (an animated WebP or PNG): it moves only where ringMoves allows.
   function pfAvatar(user, ring, level, size) {
     const u = user || {}, r = ring || { style: 'level' };
     const img = pic(u.avatar);
     const face = img ? `<img src="${esc(img)}" alt="" width="${size}" height="${size}">` : esc((u.username || '?').slice(0, 1).toUpperCase());
-    const frame = r.style === 'art' ? pic(r.art) : '';
+    const still = r.style === 'art' ? pic(r.art) : '';
+    const anim = r.style === 'art' && Number(size) >= RING_MOVES_AT ? pic(r.anim) : '';
+    const frame = (anim && ringMoves() ? anim : still) || '';
+    // Both kept on the picture, so switching Lighter Launcher swaps them at once (pfRingsRefresh).
+    const both = anim && still ? ` data-still="${esc(still)}" data-anim="${esc(anim)}"` : '';
     const cls = frame ? ' pf-art' : r.style === 'split' ? ' pf-split' : '';
     const p = r.style === 'level' ? (level && level.max ? 100 : Math.max(0, Math.min(100, Number(level && level.pct) || 0))) : 100;
-    return `<span class="pf-av${cls}" style="--s:${size}px;--p:${p};--ring:${bdgColour(r.c1, GOLD)};--ring2:${bdgColour(r.c2, '#EEF3F9')}"><i>${face}</i>${frame ? `<img class="pf-av-frame" src="${esc(frame)}" alt="">` : ''}</span>`;
+    return `<span class="pf-av${cls}" style="--s:${size}px;--p:${p};--ring:${bdgColour(r.c1, GOLD)};--ring2:${bdgColour(r.c2, '#EEF3F9')}"><i>${face}</i>${frame ? `<img class="pf-av-frame" src="${esc(frame)}"${both} alt="">` : ''}</span>`;
+  }
+  // After Lighter Launcher, Reduce Motion or Optimization Mode changed: the animated rings already
+  // on screen stop or start moving without the page being drawn again.
+  function pfRingsRefresh() {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+    const go = ringMoves();
+    document.querySelectorAll('img.pf-av-frame[data-anim]').forEach((img) => {
+      const want = go ? img.dataset.anim : img.dataset.still;
+      if (want && img.getAttribute('src') !== want) img.setAttribute('src', want);
+    });
   }
 
   // The signed-in player's card, when it's theirs (the account can change under it).
@@ -62,10 +92,14 @@
   // The card at the top of Settings > Account: the hero, and their numbers under it.
   function pfCard(c) {
     const st = c.stats || {};
-    const stat = (n, name) => `<div><strong>${esc(n)}</strong><span>${esc(name)}</span></div>`;
+    const stat = (n, name, full) => `<div${full ? ` title="${esc(full)}"` : ''}><strong>${esc(n)}</strong><span>${esc(name)}</span></div>`;
+    // The tile is narrow: whole hours once there's an hour ("9 hrs", as on the shared card), the
+    // exact time when you point at it.
+    const secs = st.played || 0;
+    const played = !secs ? '0' : secs < 3600 ? fmtTimeShort(secs) : fmtTimeShort(Math.round(secs / 3600) * 3600);
     return `<div class="pf-card">
       ${pfHero(c)}
-      <div class="pf-stats">${stat(fmtNum(st.points || 0), t('Points'))}${stat(fmtNum(st.score || 0), t('Score'))}${stat(fmtNum(st.unlocks || 0), t('Unlocks'))}${stat(fmtNum(st.mastered || 0), t('Mastered'))}${stat(fmtNum(st.beaten || 0), t('Beaten'))}${stat(st.played ? fmtTime(st.played) : '0', t('Played'))}</div>
+      <div class="pf-stats">${stat(fmtNum(st.points || 0), t('Points'))}${stat(fmtNum(st.score || 0), t('Score'))}${stat(fmtNum(st.unlocks || 0), t('Unlocks'))}${stat(fmtNum(st.mastered || 0), t('Mastered'))}${stat(fmtNum(st.beaten || 0), t('Beaten'))}${stat(played, t('Played'), secs >= 3600 ? fmtTime(secs) : '')}</div>
     </div>`;
   }
 
@@ -225,5 +259,5 @@
     }
   }
 
-  Object.assign(window, { pfAvatar, pfPic: pic, pfHero, pfCard, myCard, loadMyCard, pfSettings, pfAct, pfPicNo: picNo, pfMine, pfRename: rename });
+  Object.assign(window, { pfAvatar, pfRingsRefresh, pfPic: pic, pfHero, pfCard, myCard, loadMyCard, pfSettings, pfAct, pfPicNo: picNo, pfMine, pfRename: rename });
 })();

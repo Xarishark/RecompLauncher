@@ -28,6 +28,7 @@ function launcher(answers = []) {
     esc: (x) => String(x == null ? '' : x).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])),
     media: (u) => 'rlimg://' + u,
     fmtTime: (s) => `${Math.round(s / 3600)} hours`,
+    fmtTimeShort: (s) => (s < 3600 ? `${Math.round(s / 60)} min` : `${Math.round(s / 3600)} hrs`),
     invoke: (cmd, args) => { asked.push([cmd, args]); const a = answers.shift(); return typeof a === 'function' ? a() : Promise.resolve(a); },
     T: { event: { listen: (name, f) => { heard[name] = f; } } },
     renderAccountBits: () => drawn.push(S.prof.me),
@@ -92,9 +93,20 @@ test('the card says who they are: name, level, title, rank, what is left to the 
   assert.match(html, /<i style="width:17%"><\/i>/);
   assert.match(html, /background-image:url\('rlimg:\/\/\/media\/profile\/card-9\.webp'\);background-position:center 20%/);
   assert.match(html, /--t1:#1B2A4A;--t2:#0A101C/);
-  for (const [n, name] of [['9,170', 'Points'], ['14,820', 'Score'], ['412', 'Unlocks'], ['2', 'Mastered'], ['4', 'Beaten'], ['2 hours', 'Played']]) {
+  for (const [n, name] of [['9,170', 'Points'], ['14,820', 'Score'], ['412', 'Unlocks'], ['2', 'Mastered'], ['4', 'Beaten']]) {
     assert.ok(html.includes(`<div><strong>${n}</strong><span>${name}</span></div>`), name);
   }
+  // Played is short, in whole hours, with the full time when you point at it.
+  assert.ok(html.includes('<div title="2 hours"><strong>2 hrs</strong><span>Played</span></div>'));
+});
+
+test('a long play time fits its tile: whole hours, rounded like the shared card', () => {
+  const { ctx } = launcher();
+  const html = ctx.pfCard({ user: { username: 'Ruben' }, level: { level: 1 }, stats: { played: 8 * 3600 + 41 * 60 } });
+  assert.ok(html.includes('<strong>9 hrs</strong><span>Played</span>'));
+  assert.ok(!html.includes('41'));
+  // Under an hour it's minutes, with nothing more to show on hover.
+  assert.ok(ctx.pfCard({ user: { username: 'a' }, level: { level: 1 }, stats: { played: 46 * 60 } }).includes('<div><strong>46 min</strong><span>Played</span></div>'));
 });
 
 test('a new player\'s card stands on its own: no title, no rank, no calling card', () => {
@@ -328,4 +340,38 @@ test('a new username from any layout: checked, sent once, and the website\'s no 
   assert.deepEqual(L.shown.toasts.pop(), ['Username changed.', false]);
   await tick(); await tick();
   assert.equal(L.shown.reloads, 1);
+});
+
+test('an animated ring moves when drawn large, and shows its still picture when small or when motion is off', () => {
+  const { ctx } = launcher();
+  const classes = new Set(), phone = { on: false }, frames = [];
+  ctx.document = {
+    documentElement: {},
+    body: { classList: { contains: (c) => classes.has(c) } },
+    querySelector: (sel) => (phone.on && sel.includes('.ph-lite') ? {} : null),
+    querySelectorAll: () => frames,
+  };
+  const ring = { style: 'art', art: '/media/profile/ring-49-a.png', anim: '/media/profile/ring-49-b.webp' };
+  const still = /src="rlimg:\/\/\/media\/profile\/ring-49-a\.png"/, moving = /src="rlimg:\/\/\/media\/profile\/ring-49-b\.webp"/;
+  // A card (84), Big Picture (132), Customize (72) and the leaderboard's top three (64): it moves.
+  for (const size of [64, 72, 84, 132]) assert.match(ctx.pfAvatar(CARD.user, ring, CARD.level, size), moving, String(size));
+  // The side menu (26), the phone's header (40) and list rows (36): the still picture.
+  for (const size of [26, 36, 40]) assert.match(ctx.pfAvatar(CARD.user, ring, CARD.level, size), still, String(size));
+  // Lighter Launcher (on by itself on handhelds, phones and TV boxes), less motion, the phone's own switches.
+  for (const c of ['lighter', 'still']) { classes.add(c); assert.match(ctx.pfAvatar(CARD.user, ring, CARD.level, 84), still, c); classes.delete(c); }
+  phone.on = true;
+  assert.match(ctx.pfAvatar(CARD.user, ring, CARD.level, 84), still);
+  phone.on = false;
+  // A ring with no animation is its picture everywhere; an animation only from the website's own folder.
+  assert.match(ctx.pfAvatar(CARD.user, { style: 'art', art: ring.art }, CARD.level, 84), still);
+  assert.match(ctx.pfAvatar(CARD.user, { style: 'art', art: ring.art, anim: 'https://evil.example/x.webp' }, CARD.level, 84), still);
+  // Switching motion off swaps the rings already on screen, and back again.
+  const html = ctx.pfAvatar(CARD.user, ring, CARD.level, 84);
+  const attr = (n) => html.match(new RegExp(`${n}="([^"]+)"`))[1];
+  const img = { src: attr('src'), dataset: { still: attr('data-still'), anim: attr('data-anim') }, getAttribute() { return this.src; }, setAttribute(k, v) { this.src = v; } };
+  frames.push(img);
+  classes.add('lighter'); ctx.pfRingsRefresh();
+  assert.equal(img.src, 'rlimg:///media/profile/ring-49-a.png');
+  classes.delete('lighter'); ctx.pfRingsRefresh();
+  assert.equal(img.src, 'rlimg:///media/profile/ring-49-b.webp');
 });

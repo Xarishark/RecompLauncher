@@ -2098,7 +2098,10 @@
     const insets = bp ? { top: 0, right: edges.right, bottom: 0, left: edges.left } : edges;
     const side = Math.max(insets.left, insets.right);
     root.style.setProperty('--z', P.z.toFixed(4));
-    root.style.setProperty('--pt', px(insets.top));
+    // Under the announcement bar (announce.js) the bar covers the status bar instead, so the page
+    // needs no room of its own up there.
+    document.body.style.setProperty('--anb-pt', insets.top + 'px');
+    root.style.setProperty('--pt', px(document.body.classList.contains('anb-fixed') ? 0 : insets.top));
     root.style.setProperty('--sb', px(insets.bottom));
     root.style.setProperty('--pnl', px(insets.left));
     root.style.setProperty('--pnr', px(insets.right));
@@ -2116,6 +2119,8 @@
     fit();
   }
   window.phoneInsets = () => { if (P.on) syncInsets(); };
+  // The announcement bar's button, for a game the launcher has (announce.js).
+  window.phoneGame = (id) => { if (P.on) openGame(id); };
   addEventListener('resize', () => { if (P.on) { fit(); syncInsets(); } });
   function applyLook() {
     const theme = pref.theme();
@@ -2126,6 +2131,8 @@
     root.classList.toggle('ph-solid', pref.solid());
     // Covers Only: the covers without their names under them (Settings, as on the desktop).
     root.classList.toggle('ph-bare', !!ui().hide_names);
+    // Animated avatar rings stop or start moving with Optimization Mode and Reduce Motion.
+    if (window.pfRingsRefresh) window.pfRingsRefresh();
     if (root.dataset.theme === theme) return;
     root.dataset.theme = theme;
     if (S.os === 'android') invoke('android_edges', { phone: true, light: theme === 'light' }).catch(() => {});

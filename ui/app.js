@@ -96,7 +96,14 @@ const ago = (ts) => {
   if (d < 1) return t('today'); if (d < 2) return t('yesterday'); if (d < 7) return t('this week'); if (d < 14) return t('last week'); if (d < 31) return t('this month');
   return new Date(ts * 1000).toLocaleDateString(curLocale(), { month: 'short', day: 'numeric', year: 'numeric' });
 };
-const date = (s) => { const d = new Date(s); return isNaN(d) ? '' : d.toLocaleDateString(curLocale(), { month: 'short', day: 'numeric', year: 'numeric' }); };
+// A bare day ("2026-11-29", as the catalog gives release dates) is that day wherever you are. Date
+// reads it as midnight UTC, which is the day before anywhere west of UTC.
+const DAY_ONLY = /^(\d{4})-(\d{2})-(\d{2})$/;
+const date = (s) => {
+  const day = typeof s === 'string' && DAY_ONLY.exec(s);
+  const d = day ? new Date(+day[1], +day[2] - 1, +day[3]) : new Date(s);
+  return isNaN(d) ? '' : d.toLocaleDateString(curLocale(), { month: 'short', day: 'numeric', year: 'numeric' });
+};
 const catIcon = (k) => (GENRES[k] ? `<i class="cat-ico" style="--m:url(img/cat/${k}.png)" aria-hidden="true"></i>` : '');
 const osIcon = (k) => `<i class="os-ico" style="--m:url(img/${k}.svg)" title="${OS_NAME[k] || k}" aria-hidden="true"></i>`;
 const originName = (id) => ((S.cat && S.cat.origins) || []).find((o) => o.id === id)?.name || id || '';
@@ -294,18 +301,21 @@ const turnkeyFirst = (list) => [...list.filter(easyTag), ...list.filter((a) => !
 // Games added to the Library without installing them yet (like a store's library): id → when.
 // Text Size: the whole window zoomed, like a browser's zoom, and kept for next time.
 const UI_SCALES = [0.9, 1, 1.1, 1.25, 1.5];
-const uiScale = () => { const v = Number(((S.settings && S.settings.ui) || {}).ui_scale); return UI_SCALES.includes(v) ? v : 1; };
+// Never picked a size: 110% on a computer, 100% on phones and tablets (kept in step with
+// TEXT_SIZE_DEFAULT in lib.rs). A size someone picked, 100% too, is kept.
+const uiScaleDefault = () => (S.os === 'android' || S.os === 'ios' ? 1 : 1.1);
+const uiScale = () => { const v = Number(((S.settings && S.settings.ui) || {}).ui_scale); return UI_SCALES.includes(v) ? v : uiScaleDefault(); };
 async function setUiScale(v) {
   if (!UI_SCALES.includes(v)) return;
   try { await invoke('set_ui_scale', { scale: v }); } catch (e) { return fail(e); }
   await saveUi({ ui_scale: v }, true);
   render(true);
 }
-// Ctrl with + or - steps through the sizes, Ctrl+0 goes back to 100%.
+// Ctrl with + or - steps through the sizes, Ctrl+0 goes back to the default size.
 addEventListener('keydown', (e) => {
   if (!(e.ctrlKey || e.metaKey) || e.altKey || !S.settings) return;
   const i = UI_SCALES.indexOf(uiScale());
-  const to = ['+', '='].includes(e.key) ? UI_SCALES[Math.min(i + 1, UI_SCALES.length - 1)] : e.key === '-' ? UI_SCALES[Math.max(i - 1, 0)] : e.key === '0' ? 1 : null;
+  const to = ['+', '='].includes(e.key) ? UI_SCALES[Math.min(i + 1, UI_SCALES.length - 1)] : e.key === '-' ? UI_SCALES[Math.max(i - 1, 0)] : e.key === '0' ? uiScaleDefault() : null;
   if (to == null) return;
   e.preventDefault();
   if (to !== uiScale()) setUiScale(to);
@@ -504,16 +514,54 @@ async function addRomFolder() {
   await saveSettings({ rom_dirs: uniq([...(S.settings.rom_dirs || []), typeof p === 'string' ? p : p.path]) });
   return scanRoms();
 }
-// Make Console Folders: a folder for each console, in Games/ROMs (the one a Flatpak reads without
-// the system's picker) or in one the player picks, on any disk. The core makes them and says what
-// the ROM folders become, so a folder already listed is never scanned twice.
+// Which folder gets the console folders: the ROM folders listed in Settings, each with whether it
+// can take them (the core says: empty, or holding only console folders made before), and a way to
+// add an empty one. Resolves to 'dir:<path>', 'pick' or null.
+async function pickTreeFolder() {
+  const dirs = S.settings.rom_dirs || [];
+  const states = dirs.length ? (await invoke('console_folders_targets', { folders: dirs }).catch(fail)) || [] : [];
+  const SAY = {
+    empty: t('Empty'),
+    consoles: t('Has console folders. The missing ones are added.'),
+    files: t('Has files in it, so it can\'t be used.'),
+    drive: t('A whole drive. Use a folder on it.'),
+    missing: t('Not found. Is its drive connected?'),
+  };
+  const ok = (s) => s.state === 'empty' || s.state === 'consoles';
+  const card = (s, i) => (ok(s)
+    ? `<button type="button" class="pick-card pick-btn" data-x="d${i}"><b class="path">${esc(s.dir)}</b><span>${esc(SAY[s.state])}</span></button>`
+    : `<div class="pick-card off" aria-disabled="true"><b class="path">${esc(s.dir)}</b><span>${esc(SAY[s.state] || '')}</span></div>`);
+  const none = states.some(ok) ? '' : `<p class="muted">${esc(dirs.length ? t('None of your ROM folders is empty. Add an empty one to make them in.') : t('You have no ROM folders yet. Add an empty one to make them in.'))}</p>`;
+  const title = t('Where Should the Console Folders Go?');
+  const html = `<h2>${esc(title)}</h2><p>${esc(t('A folder for each console, in one of your ROM folders. It has to be empty, so nothing you already have gets mixed in.'))}</p>${none}
+    <div class="pick-list">${states.map(card).join('')}<button type="button" class="pick-card pick-btn" data-x="pick"><b>${esc(t('Add an Empty Folder…'))}</b><span>${esc(t('Pick or make an empty folder. It joins your ROM folders.'))}</span></button></div>`;
+  return new Promise((res) => {
+    let picked = null;
+    const box = modal(html, (x, close) => {
+      const k = x.dataset.x, s = k && k[0] === 'd' ? states[Number(k.slice(1))] : null;
+      if (k === 'pick') picked = 'pick';
+      else if (s) picked = 'dir:' + s.dir;
+      else return;
+      close();
+    }, title);
+    new MutationObserver((m, o) => { if (!box.isConnected) { o.disconnect(); res(picked); } }).observe(document.body, { childList: true });
+  });
+}
+// Create Console Folders: a folder for each console in an empty folder (one of the player's ROM
+// folders, or a new one they add). The core checks it's empty again, makes them and says what the
+// ROM folders become, so a folder already listed is never scanned twice.
 async function makeConsoleFolders() {
-  const intro = `<p>${esc(t('A folder for each console, to sort your ROMs and disc images into. Files already there stay where they are.'))}</p>`;
-  const where = await ask(t('Make Console Folders'), intro, [{ label: t('Choose Another…'), v: 'pick' }, { label: t('In Games/ROMs'), v: 'games', main: true }]);
+  const where = await pickTreeFolder();
   if (!where) return;
-  const picked = where === 'games' ? await invoke('games_rom_folder').catch(fail) : await pickFile({ title: t('Where to make the console folders'), directory: true }).catch(fail);
-  if (!picked) return;
-  const dir = typeof picked === 'string' ? picked : picked.path;
+  let dir = where.startsWith('dir:') ? where.slice(4) : '';
+  if (where === 'pick') {
+    const p = await pickFile({ title: t('An empty folder for your console folders'), directory: true }).catch(fail);
+    if (!p) return;
+    dir = typeof p === 'string' ? p : p.path;
+    const [st] = (await invoke('console_folders_targets', { folders: [dir] }).catch(fail)) || [];
+    if (!st) return;
+    if (st.state !== 'empty' && st.state !== 'consoles') return toast(t('That folder has files in it. Pick an empty one, or make a new folder in the picker.'), true);
+  }
   const made = await invoke('console_folders_make', { dir }).catch(fail);
   if (!made) return;
   // Looked through only when the list changed: new console folders are empty. What was made is
@@ -523,10 +571,9 @@ async function makeConsoleFolders() {
     await saveSettings({ rom_dirs: made.rom_dirs });
     await scanRoms();
   }
-  // The core picks the place: a ROMs folder inside a picked folder that holds other things.
-  const at = made.dir || dir, folders = made.failed.join(', ');
-  if (folders) toast(tf('Couldn\'t make {folders} in {dir}. The other console folders are there.', { folders, dir: at }));
-  else toast(tf('Console folders made in {dir}.', { dir: at }));
+  const folders = made.failed.join(', ');
+  if (folders) toast(tf('Couldn\'t make {folders} in {dir}. The other console folders are there.', { folders, dir }));
+  else toast(tf('Console folders made in {dir}.', { dir }));
 }
 // The folder names the scanner reads a console from, by console, from the core's own list, so
 // what this shows is what it follows.
@@ -573,6 +620,9 @@ const repoFiles = (repo) => isSF(repo) ? `https://sourceforge.net/projects/${sfN
 const viewOn = (repo) => (isSF(repo) ? t('View on SourceForge') : isFJ(repo) ? tf('View on {host}', { host: fjServer(repo) }) : hostName(repo));
 // Where Report a problem goes: the catalog's own link when it gives one (https), else the project's.
 const reportUrl = (a) => (a && /^https:\/\//i.test(String(a.report_url || '')) ? String(a.report_url) : repoIssues(a.repo));
+// no_reports in the catalog: its developer doesn't take reports for games run from a launcher. Nothing
+// points players to them or to us: the crash window says so in red and offers nowhere to send it.
+const noReports = (a) => !!(a && a.no_reports);
 window.isSF = isSF;
 window.isFJ = isFJ;
 window.repoFiles = repoFiles;
@@ -1526,7 +1576,8 @@ const SUP_GIT = '<circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/>
 // The Ask box, most important first: no file that reaches players, a feature nobody does, features
 // we fill in for them, then only the verification. Null when there's nothing to ask.
 function supportAsk(a, source, rows) {
-  if (!a.repo) return null;
+  // no_ask: the store turned it off for this recomp (developers who asked not to be contacted about it).
+  if (!a.repo || a.no_ask) return null;
   const d = devOf(a);
   const verified = !!(d && d.verified);
   const who = (d && d.name) || a.author || repoOwner(a);
@@ -1586,7 +1637,7 @@ function supportProblemCard(a, problem) {
   const g = S.library[a.id];
   const version = (g && g.tag) || storeTag(a, g) || a.version || '';
   const ask = { kind: 'broken', verified: !!(d && d.verified), todo: [], game: a.name || a.id, version, error: problem };
-  const tell = a.repo ? `<button type="button" class="btn main" data-act="url" data-url="${esc(askSupportUrl(a, ask))}">${esc(t('Tell the Developer'))}</button>` : '';
+  const tell = a.repo && !a.no_ask ? `<button type="button" class="btn main" data-act="url" data-url="${esc(askSupportUrl(a, ask))}">${esc(t('Tell the Developer'))}</button>` : '';
   return `<div class="card sup-card"><div class="card-h sup-h"><h3>${esc(t('Launcher Support'))}</h3><span class="tag paused">${esc(t('File Problem'))}</span></div>
     <div class="sup-src">${byDev(a)}</div>
     <div class="sup-ask sup-problem"><p>${esc(t('This game\'s recomplauncher.json has a problem, so the launcher can\'t use it and sets nothing up from it. It still installs and plays; set it up the way its project explains.'))}</p><p class="sup-err">${esc(problem)}</p>${tell}</div></div>`;
@@ -5293,6 +5344,8 @@ const INFO_I = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stro
 // the Update). Its own colour, apart from the store's Safe pill.
 const BUILT_I = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>';
 const BUILT_TIP = N_("Built again after this update, so it's ready to play.");
+// A building row's Open: its game's page, with the build's window on top.
+const OPEN_I = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6M20 4l-8.5 8.5M18 14v4.5A1.5 1.5 0 0 1 16.5 20h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H10"/></svg>';
 // Each game's newest download only (the history is newest first), like Steam: installing the same
 // game three times is one row. Its older downloads fold under it on Downloads.
 function latestPerGame(hist) {
@@ -5378,8 +5431,11 @@ function pageDownloads() {
     return `<div class="dl-row dl-moving">${wide(id)}<div class="mid">${nameLine(id, nextTag(id))}<span class="dl-phase" data-dl-phase="${esc(id)}">${dlLine(id)}</span>${progress(id)}</div>${two}${xBtn(id)}</div>`; };
   // A build for an update has the pill of the version it builds; a first Easy Setup has none.
   const buildTag = (id) => (id === S.building || updateBuildDue(id) ? (S.library[id] || {}).tag : '');
+  // Only a build that has sent its first step has Open: before that (waiting its turn, or a build
+  // after an update just starting) it has no window to show. That first step redraws the row.
+  const openBtn = (id) => (!(S.setupJobs || {})[id] ? '' : `<button type="button" class="btn sm sq" data-act="build-open" data-id="${esc(id)}" aria-label="${esc(t('Open'))}" title="${esc(t('Open'))}">${OPEN_I}</button>`);
   const buildRow = (id) => { const p = buildPct(id);
-    return `<div class="dl-row dl-moving">${wide(id)}<div class="mid">${nameLine(id, buildTag(id))}<span class="dl-phase" data-build-line="${esc(id)}">${esc(buildLine(id))}</span><div class="prog" data-build-prog="${esc(id)}"><div class="track${p ? '' : ' busy'}"><i style="width:${p}%"></i></div></div></div>${xBtn(id, 'build-cancel')}</div>`; };
+    return `<div class="dl-row dl-moving">${wide(id)}<div class="mid">${nameLine(id, buildTag(id))}<span class="dl-phase" data-build-line="${esc(id)}">${esc(buildLine(id))}</span><div class="prog" data-build-prog="${esc(id)}"><div class="track${p ? '' : ' busy'}"><i style="width:${p}%"></i></div></div></div>${openBtn(id)}${xBtn(id, 'build-cancel')}</div>`; };
   const quietRow = (id, sub, act) => { const a = appOf(id);
     return `<div class="dl-row dl-q">${wide(id)}<div class="mid"><b>${esc(a.name)}</b><span class="dl-sub"><span>${sub}</span>${pillOf(id, nextTag(id))}</span></div><span class="dl-state">${esc(t('Queued'))}</span>${xBtn(id, act)}</div>`; };
   // An update held back for the build before it says so; any other waiting download says what
@@ -5654,6 +5710,26 @@ function clockSelect(cur) {
   const opts = CLOCKS.map(([c, label]) => `<option value="${c}"${(cur || '') === c ? ' selected' : ''}>${esc(tf(label, { time: clockSample(c) }))}</option>`).join('');
   return `<select class="sel" data-act="clock" aria-label="${esc(t('Clock'))}">${opts}</select>`;
 }
+// Settings' lists of folders (the Recomp Library's and the ROMs'), drawn the same way: what the list
+// is for under its heading, then each folder as a row with its actions as icon buttons (shown while
+// the row is pointed at or has focus, always on touch screens and in Big Picture), and the way to
+// add one as the list's last row.
+// g: { title, note, items: [{ path, meta, def, acts: [{ act, label, icon, path?, n?, danger? }] }],
+// add: { act, label, also? }, extra (header buttons), tail (under the card), foot (a line under
+// it), more (rows for a card under it) }.
+const plSvg = (k, s = 16) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${MI[k] || ''}</svg>`;
+const plIconBtn = (a, path) => `<button type="button" class="btn sm icon${a.danger ? ' danger' : ''}" data-act="${a.act}" data-path="${esc(a.path || path)}"${a.n != null ? ` data-n="${a.n}"` : ''} aria-label="${esc(a.label)}" title="${esc(a.label)}">${plSvg(a.icon)}</button>`;
+const plRow = (it) => `<div class="pl-row"><div class="pl-k"><div class="pl-p"><b class="path" title="${esc(it.path)}">${esc(it.path)}</b>${it.def ? `<span class="tag pl-def">${esc(t('Default'))}</span>` : ''}</div><span class="pl-m">${esc(it.meta)}</span></div>`
+  + `<div class="acts">${it.acts.map((a) => plIconBtn(a, it.path)).join('')}</div></div>`;
+function pathGroup(g) {
+  const rows = g.items.length ? g.items.map(plRow).join('') : `<p class="pl-empty">${esc(t('No folders yet.'))}</p>`;
+  const add = `<button type="button" class="btn sm pl-dash" data-act="${g.add.act}">${plSvg('plus')}${esc(g.add.label)}</button>`
+    + (g.add.also || []).map((a) => `<button type="button" class="btn sm" data-act="${a.act}">${a.icon ? plSvg(a.icon) : ''}${esc(a.label)}</button>`).join('');
+  return `<section class="set-group pl"><div class="set-gh"><h3>${esc(g.title)}</h3>${g.extra ? `<span class="acts">${g.extra}</span>` : ''}</div>`
+    + `<p class="pl-note">${esc(g.note)}</p><div class="card">${rows}<div class="pl-addrow">${add}</div></div>${g.tail || ''}`
+    + (g.foot ? `<p class="pl-foot">${g.foot}</p>` : '')
+    + (g.more ? `<div class="card">${g.more}</div>` : '') + '</section>';
+}
 function pageSettings() {
   const st = S.settings, ui = st.ui || {}, sw = (k, on, label, act = 'toggle', off = false) => `<button type="button" class="switch" role="switch" aria-checked="${!!on && !off}" aria-label="${esc(label)}" data-act="${act}" data-k="${k}"${off ? ' disabled' : ''}></button>`;
   const libs = S.libs.length ? S.libs : [{ path: st.library_dir, default: true, games: Object.keys(S.library).length }];
@@ -5666,7 +5742,6 @@ function pageSettings() {
   // in Libraries gets a Kept Downloads button too.
   const keepToggle = sw('keep_downloads', st.keep_downloads, t('Keep downloaded files'));
   const keptIn = (dir) => String(dir).replace(/[\\/]+$/, '') + (String(dir).includes('\\') ? '\\' : '/') + '.downloads';
-  const keptLibBtn = (dir) => st.keep_downloads ? `<button type="button" class="btn sm" data-act="folder" data-path="${esc(keptIn(dir))}">${esc(t('Kept Downloads'))}</button>` : '';
   const libDir = String(st.library_dir || '');
   const keptFolder = keptIn(libDir);
   const keptOpen = `<button type="button" class="btn sm" data-act="folder" data-path="${esc(keptFolder)}">${esc(t('Open'))}</button>`;
@@ -5706,17 +5781,42 @@ function pageSettings() {
     case 'reviews':
       body = reviewsSection(group, row);
       break;
-    case 'library':
-      body = group(t('Recomp Library'), `<p class="set-note">${esc(t('Each game gets its own folder in a library. Add folders on other drives to spread games out; new games go to the default one unless you pick another when you install.'))}</p>
-        ${libs.map((l) => `<div class="set-row"><div class="k"><b class="path">${esc(l.path)}</b><span>${l.free != null ? esc(tf('{free} free', { free: fmtB(l.free) })) + ' · ' : ''}${esc(tn(l.games, '1 recomp', '{n} recomps'))}${l.default ? ' · ' + esc(t('default')) : ''}</span></div><div class="acts"><button type="button" class="btn sm" data-act="folder" data-path="${esc(l.path)}">${esc(t('Open'))}</button>${keptLibBtn(l.path)}${l.default ? '' : `<button type="button" class="btn sm" data-act="lib-default" data-path="${esc(l.path)}">${esc(t('Make default'))}</button><button type="button" class="btn sm danger" data-act="lib-remove" data-path="${esc(l.path)}" data-n="${l.games || 0}">${esc(t('Remove'))}</button>`}</div></div>`).join('')}${sharedLibraryNote(libs.map((l) => l.path))}`,
-        `<button type="button" class="btn sm" data-act="lib-add">${esc(t('Add a folder'))}</button>`)
+    case 'library': {
+      // Each folder a row with its own actions, the way to add one as the list's last row, and what
+      // the list is for in a note under its heading: the same for both lists.
+      const romDirs = st.rom_dirs || [];
+      const libItems = libs.map((l) => ({
+        path: l.path,
+        def: !!l.default,
+        meta: (l.free != null ? tf('{free} free', { free: fmtB(l.free) }) + ' · ' : '') + tn(l.games, '1 recomp', '{n} recomps'),
+        acts: [
+          { act: 'folder', label: t('Open'), icon: 'folder' },
+          st.keep_downloads && { act: 'folder', path: keptIn(l.path), label: t('Kept Downloads'), icon: 'down' },
+          !l.default && { act: 'lib-default', label: t('Make default'), icon: 'star' },
+          !l.default && { act: 'lib-remove', label: t('Remove'), icon: 'bin', danger: true, n: l.games || 0 },
+        ].filter(Boolean),
+      }));
+      const romItems = romDirs.map((d) => ({ path: d, meta: folderCounts(d), acts: [{ act: 'folder', label: t('Open'), icon: 'folder' }, { act: 'rom-remove', label: t('Remove'), icon: 'bin', danger: true }] }));
+      body = pathGroup({
+        title: t('Recomp Library'),
+        note: t('Each game gets its own folder in a library. Add folders on other drives to spread games out; new games go to the default one unless you pick another when you install.'),
+        items: libItems,
+        add: { act: 'lib-add', label: t('Add a folder') },
+        tail: sharedLibraryNote(libs.map((l) => l.path)),
+      })
         + group(t('Installing'), row(t('Ask Where to Install'), t('Pick the folder for each new game when you install it, Easy Setup too. Off: new games go to the default library.'), sw('ask_where', ui.ask_where, t('Ask Where to Install'), 'ui-toggle'))
           + row(t('Easy Setup'), t('The launcher sets up new games with your copy. Off: they install as they come and you set them up yourself. Games you have keep how they are; change one in its Manage tab.'), sw('easy_skip_all', !ui.easy_skip_all, t('Easy Setup'), 'easy-all')))
-        + group(t('Where do you keep your ROMs?'), `<p class="set-note">${esc(t('Point the launcher at your ROMs, disc images and game backups. It shows which have recomps, sets them up with your copy, and lets you know when a new recomp comes out for one. Files are only read on this PC.'))}</p>
-        ${(st.rom_dirs || []).length ? (st.rom_dirs || []).map((d) => `<div class="set-row"><div class="k"><b class="path">${esc(d)}</b><span>${esc(folderCounts(d))}</span></div><div class="acts"><button type="button" class="btn sm" data-act="folder" data-path="${esc(d)}">${esc(t('Open'))}</button><button type="button" class="btn sm danger" data-act="rom-remove" data-path="${esc(d)}">${esc(t('Remove'))}</button></div></div>`).join('') : `<p class="set-empty">${esc(t('No folders yet.'))}</p>`}
-        ${nOwned ? `<p class="set-foot">${esc(tn(nOwned, '1 of your games has a recomp.', '{n} of your games have recomps.'))} <a href="#" data-go="home">${esc(t('See them on Home'))}</a></p>` : ''}
-        ${row(t('Add Found Games to the Library'), t('On: recomps for the games it finds go into your Library, ready to set up. Off: they show on Home, and you add the ones you want.'), sw('found_lib_off', !ui.found_lib_off, t('Add Found Games to the Library'), 'found-lib'))}`,
-        `<span class="acts"><button type="button" class="btn sm" data-act="rom-scan">${esc(t('Look again'))}</button><button type="button" class="btn sm" data-act="rom-emus">${esc(t('From My Emulators'))}</button><button type="button" class="btn sm" data-act="rom-make">${esc(t('Make Console Folders'))}</button><button type="button" class="btn sm main" data-act="rom-add">${esc(t('Add a folder'))}</button><button type="button" class="btn sm icon" data-act="rom-names" aria-label="${esc(t('Console Folder Names'))}" title="${esc(t('Console Folder Names'))}">${INFO_I}</button></span>`)
+        + pathGroup({
+          title: t('Where do you keep your ROMs?'),
+          note: t('Point the launcher at your ROMs, disc images and game backups. It shows which have recomps, sets them up with your copy, and lets you know when a new recomp comes out for one. Files are only read on this PC.'),
+          items: romItems,
+          add: { act: 'rom-add', label: t('Add a folder'), also: [{ act: 'rom-emus', label: t('From My Emulators'), icon: 'apps' }] },
+          extra: `<button type="button" class="btn sm icon" data-act="rom-scan" aria-label="${esc(t('Look again'))}" title="${esc(t('Look again'))}">${fbIcon('refresh', 16)}</button><button type="button" class="btn sm icon" data-act="rom-names" aria-label="${esc(t('Console Folder Names'))}" title="${esc(t('Console Folder Names'))}">${INFO_I}</button>`,
+          foot: nOwned ? `${esc(tn(nOwned, '1 of your games has a recomp.', '{n} of your games have recomps.'))} <a href="#" data-go="home">${esc(t('See them on Home'))}</a>` : '',
+          // Under the list: a folder for each console, made in an empty ROM folder, and what a look does with what it finds.
+          more: row(t('Create Console Folders'), t('A folder for each console, made in an empty ROM folder, to sort your ROMs and disc images into.'), `<button type="button" class="btn sm" data-act="rom-make">${esc(tc(N_('Create|folders')))}</button>`)
+            + row(t('Add Found Games to the Library'), t('On: recomps for the games it finds go into your Library, ready to set up. Off: they show on Home, and you add the ones you want.'), sw('found_lib_off', !ui.found_lib_off, t('Add Found Games to the Library'), 'found-lib')),
+        })
         + group(t('Desktop shortcuts'), row(t('Shortcuts Go Through the Launcher'), t('Off: a game\'s desktop shortcut starts the game itself, for front ends like RetroBat. On: it opens the launcher, which brings your shader, cloud saves and play time along.'), sw('shortcut_launcher', ui.shortcut_launcher, t('Shortcuts Go Through the Launcher'), 'ui-toggle')))
         + (S.steam ? steamSyncGroup(group, row, sw) : '')
         + (S.os === 'windows' ? group(t('Picking files'), row(t('Use the Launcher\'s Own File Browser'), t('Off: Windows\' own window for picking files and folders. On: the launcher\'s, which marks the games it knows and can unzip.'), sw('own_picker', ui.own_picker, t('Use the Launcher\'s Own File Browser'), 'ui-toggle'))) : '')
@@ -5726,6 +5826,7 @@ function pageSettings() {
           <span class="acts"><input class="field sm" id="sgdb-key" type="password" autocomplete="off" spellcheck="false" value="${esc(ui.sgdb_key || '')}" aria-label="${esc(t('SteamGridDB API Key'))}"><button type="button" class="btn sm" data-act="sgdb-save">${esc(t('Save'))}</button></span></div>`
           + launchboxRow(ui));
       break;
+    }
     case 'bring':
       body = window.migratePage ? window.migratePage(group) : '';
       break;
@@ -6368,6 +6469,9 @@ function go(view, arg, fromEl) {
   if (view === 'home') homeMaybe();
   if (view === 'saves' && window.loadSavesAll) window.loadSavesAll();
   if (view === S.view && arg === S.arg) { if (view === 'game' && S.nextTab) { S.tab = S.nextTab; S.nextTab = null; } return render(true); }
+  // Another page: a menu of the one being left goes with it. Ctrl+F and "/" (Discover) and an
+  // opened link change the page without the click that closes menus.
+  closeMenu();
   S.back.push({ view: S.view, arg: S.arg, tab: S.tab, scroll: $('#main').scrollTop });
   if (S.back.length > 40) S.back.shift();
   if (view === 'game') { S.from = S.view === 'game' ? S.from : S.view; S.tab = S.nextTab || 'overview'; S.nextTab = null; }
@@ -6405,6 +6509,9 @@ function tabsToTop() {
 
 function back() {
   if (back.busy) return;
+  // A menu belongs to the page being left. The mouse's back button and Alt+Left come without the
+  // click that closes menus, so a versions menu would otherwise stay over the page you go back to.
+  closeMenu();
   const b = S.back.pop();
   if (!b) return go('home');
   const main = $('#main'), cur = main.firstElementChild;
@@ -6945,6 +7052,8 @@ function applyLighter() {
   // only by default keeps its animations (the blur and moving pictures stay off).
   const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches && S.os !== 'linux';
   document.body.classList.toggle('still', st.lighter === true || reduce);
+  // Animated avatar rings on screen follow at once (player-card.js).
+  if (typeof window !== 'undefined' && window.pfRingsRefresh) window.pfRingsRefresh();
 }
 // Linux: some PCs draw the window slowly (the web view's safer way of drawing, mostly). Frames
 // are timed only while something moves (a scroll, a key, a click, the controller), and once
@@ -7559,7 +7668,7 @@ function projectItem(x) {
 // A new issue on its project's own page, for the recomp's developer (the catalog can name another
 // page). Report to RecompLauncher is the launcher's own form.
 function devReportItem(x) {
-  if (!x || !x.repo) return [];
+  if (!x || !x.repo || noReports(x)) return [];
   return [{ act: 'url', url: reportUrl(x), label: t('Report to the Game\'s Developer'), icon: 'page' }];
 }
 
@@ -8114,7 +8223,7 @@ function blocked(id, err) {
     <p>${htmlFill(t('It stopped {file}, saying it could be harmful. New recomps get flagged by mistake a lot: they aren\'t signed yet, and the way they run old console code looks unusual to it.'), { file: `<b>${esc(m[1])}</b>` })}</p>
     <p>${esc(t('Still, check before you let it through: an online scan checks the file with about 70 antivirus programs. If only one or two flag it, it\'s almost certainly a mistake. You decide in Windows Security whether to allow it.'))}</p>
     <div class="acts grid2"><button type="button" class="btn" data-x="vt">${esc(t('Scan It Online'))}</button><button type="button" class="btn" data-x="ms">${esc(t('Report it to Microsoft'))}</button>
-      ${a.repo ? `<button type="button" class="btn" data-x="gh">${esc(t('Tell its developer'))}</button>` : `<button type="button" class="btn" data-x="folder">${esc(t('Open its folder'))}</button>`}<button type="button" class="btn main" data-x="no">${esc(t('Close'))}</button></div>`, (x) => {
+      ${a.repo && !noReports(a) ? `<button type="button" class="btn" data-x="gh">${esc(t('Tell its developer'))}</button>` : `<button type="button" class="btn" data-x="folder">${esc(t('Open its folder'))}</button>`}<button type="button" class="btn main" data-x="no">${esc(t('Close'))}</button></div>`, (x) => {
     if (x.dataset.x === 'vt') invoke('open_url', { url: 'https://www.virustotal.com/gui/home/upload' }).catch(fail);
     if (x.dataset.x === 'ms') invoke('open_url', { url: 'https://www.microsoft.com/en-us/wdsi/filesubmission' }).catch(fail);
     if (x.dataset.x === 'gh') invoke('open_url', { url: reportUrl(a) }).catch(fail);
@@ -9728,9 +9837,12 @@ async function crashModal(p) {
   // A plain exit code after a real run (30 seconds or more), on Windows (on Linux every code looks
   // plain, crashes too), with nothing found wrong: it may be how this game always closes.
   const plainExit = S.os === 'windows' && p.secs >= 30 && Math.abs(Number(p.code)) < 256 && !fix;
+  // Send It to Ripalda is for crashes the launcher had a hand in: something it can fix, a game it set
+  // up (Easy Setup) or a shader it puts in. A crash in the game itself is its developer's, not ours.
+  const ours = !!(fix || (S.easy && S.easy.has(p.id)) || g.look);
   // A crash inside the game itself (memory errors, an unhandled exception), with nothing the launcher
   // can change: its developer is who can fix it, so reporting to them comes first.
-  const gameOwn = !fix && !modName && !!(a && a.repo) && ([-1073741819, 3221225477, -1073740940, 3221226356, -1073740791, 3221226505, -1073741571, 3221225725].includes(Number(p.code)) || /unhandled exception|access violation|segmentation fault|stack overflow|panicked at|fatal error|assertion failed/i.test(said));
+  const gameOwn = !fix && !modName && !!(a && a.repo) && !noReports(a) && ([-1073741819, 3221225477, -1073740940, 3221226356, -1073740791, 3221226505, -1073741571, 3221225725].includes(Number(p.code)) || /unhandled exception|access violation|segmentation fault|stack overflow|panicked at|fatal error|assertion failed/i.test(said));
   // What players found for this crash, and whether the update before it is the likely cause.
   const fixSaid = knownFix(a, said + '\n' + String(p.said || ''), g.tag);
   // The line a recomp's runtime writes when it stops itself ("FATAL: …"): the cause, in its words.
@@ -9745,9 +9857,9 @@ async function crashModal(p) {
     ${goBack ? `<p class="go-back-note">${esc(bad ? tf('{version} is crashing for a lot of players. {old} works for most.', { version: g.tag, old: goBack }) : tf('It worked before its last update. {old}, the version you had, is one press away.', { old: goBack }))}</p>` : ''}
     <p>${modName ? esc(tf('It crashed inside a mod ({mod}), not the game itself. Turn that mod off or update it, then play again.', { mod: modName })) : sac ? esc(t('Windows blocked it. Smart App Control (or an app policy on this PC) stops programs that aren\'t signed yet, and this recomp isn\'t. You can turn Smart App Control off in Windows Security, under App & browser control. Windows may not let you turn it back on later, so it\'s your call; the other choice is to wait for the developer to sign their releases.')) : badOpts ? esc(tf('It didn\'t understand its Launch options ({options}). Clear them and play again.', { options: String(g.args).trim() })) : rootFlag && gone ? esc(tf('It\'s looking for your game files in {folder}, which isn\'t there anymore. Pick the folder with your copy of the game and it starts from there next time.', { folder: gone[1].trim() })) : rootFlag && miss ? esc(tf('It couldn\'t find {file} in the folder it was given. Pick the folder with your copy of the game and the launcher finds it inside.', { file: miss[1] })) : rootFlag ? esc(t('It needs to know where your game files are. Pick the folder with your copy of the game and it starts from there next time.')) : noFiles ? esc(copySetup ? t('It started without your game files. Set up your copy of the game once, and it finds them from then on.') : t('It started without your game files: they aren\'t where it reads them. Its developer\'s instructions say where they go.')) : eboot ? esc(t('It needs the decrypted EBOOT.elf from the game\'s update, in the update\'s USRDIR folder. A decrypted one starts with the letters ELF; the normal EBOOT.BIN renamed won\'t work. It\'s made from your own update, for example with RPCS3.')) : needTU ? esc(t('It needs the game\'s title update (the last patch for the game) along with your disc. Its developer\'s instructions say which one and where it goes.')) : dotnet ? esc(t('It needs Microsoft .NET, and the version it needs isn\'t on this PC. Install it, then play again.')) : noWrite ? esc(t('It can\'t write to its own folder, which is somewhere Windows protects (like Program Files). Move it to your Recomp Library in its Manage tab, then play again.')) : blocked ? esc(t('It couldn\'t make a folder inside its own folder. Windows Security may be blocking it: in Virus & threat protection, Ransomware protection, turn off Controlled folder access or allow this game through it, then play again.')) : noRom ? esc(t('It asks for your ROM in its own window the first time it starts, and none was picked. Play again and choose your ROM when it asks.')) : gpuReset ? esc(t('Your graphics driver stopped responding while the game was drawing. Update your graphics driver from NVIDIA, AMD or Intel; if it keeps happening, try another graphics option in its Game settings.')) : lookOn && p.secs < 30 ? esc(t('It closed soon after starting with a shader on. Some games don\'t get along with ReShade: try it without the shader.')) : inPage ? esc(t('Windows couldn\'t read part of the game from its drive while it ran. That happens when a network folder or a USB drive drops out for a moment. Move it to a drive inside this PC (Move to another drive, in its menu), then play again.')) : gl ? esc(glSetting ? tf('Your graphics driver couldn\'t start OpenGL for it. Switch {setting} in its Game settings, or update your graphics driver, then play again.', { setting: glSetting.label }) : t('Your graphics driver couldn\'t start OpenGL for it. Update your graphics driver from NVIDIA, AMD or Intel, then play again.')) : vram ? esc(t('Your graphics card ran out of memory for it. Close other games and apps using it, lower its resolution in Game settings, then play again.')) : armProton ? esc(pfxGone ? t('The Proton it ran through is missing the files it sets up a game with, so it can\'t start anything. Press Install GE-Proton to get a complete one, then play again.') : t('The Proton it ran through is built for a different kind of processor, so it can\'t run here. Press Install GE-Proton in Settings → General to get the right one, then play again.')) : umuRt ? esc(t('umu-launcher\'s Steam Linux Runtime didn\'t finish downloading, so it can\'t start games. Delete the steamrt folders in ~/.local/share/umu and play again, or update umu-launcher.')) : glibc ? esc(t('This Linux build was made for a newer Linux than yours (it needs a newer glibc). Its Windows version usually runs fine through Proton: switch to it on the game\'s page, or update your system.')) : protonGap ? esc(t('The Proton it ran through is missing a part of Windows this game needs. Press Install GE-Proton in Settings → General and play again: the launcher uses the newest Proton it finds.')) : noLib ? esc(tf('It needs {file}, which isn\'t on this PC. Install it with your system\'s package manager, then play again.', { file: noLib[1] })) : oom ? esc(t('Your PC ran out of memory for it. Close other games and apps, check that Windows\' page file is on (it\'s under Advanced system settings → Performance → Virtual memory), then play again.')) : python ? esc(t('It needs Python 3, which isn\'t on this PC. Install it from python.org (tick Add python.exe to PATH in its installer), then play again.')) : noCmd ? esc(t('It runs a command that isn\'t installed on this PC. Its developer\'s instructions say what to install first.')) : vkLoader && !twoGpu ? esc(t('Vulkan couldn\'t use your graphics card. Update your graphics driver from NVIDIA, AMD or Intel, and close overlays and recorders (like RivaTuner, OBS or Overwolf), then play again.')) : (gpu || vkLoader) && twoGpu ? esc(t('This PC has two graphics cards, and it may have started on the slower one. Use the Faster Graphics Card and Windows starts it on the faster one; if it still won\'t start, update your graphics drivers.')) : gpu ? esc(t('Your graphics card or its driver can\'t run it: it needs DirectX 12 or Vulkan. Update your graphics driver from NVIDIA, AMD or Intel, then play again.')) : oldCopies ? esc(tf('It came with older copies of {files} than Windows has, and uses those instead. Move them aside and it uses Windows\' newer ones.', { files: oldCopies.join(', ') })) : oldVulkan ? esc(tf('Your graphics driver is out of date (its Vulkan is {version}; recomps need 1.3 or newer). Update it from NVIDIA, AMD or Intel, then play again.', { version: dllf.vulkan_old })) : madeOnly ? esc(tf('It needs {files}, which it makes itself from your copy of the game. Set up your game copy (or run its setup), then play again.', { files: made.join(', ') })) : dllVC ? esc(t('Windows couldn\'t load a file it needs: a DLL that\'s missing or too old. Install the latest Microsoft Visual C++ Redistributable (x64), keep Windows up to date, then play again.')) : dllDX ? esc(tf('It needs the older DirectX runtime (June 2010), which Windows doesn\'t come with. Missing: {files}', { files: lacking.join(', ') })) : dllOwn ? esc(tf('It needs files that aren\'t on this PC: {files}. They should come with the game. Reinstall it; if they\'re still missing, its developer needs to know.', { files: lacking.join(', ') })) : toolRan ? esc(t('It printed how it\'s used and stopped. That\'s usually one of the game\'s tools, not the game. Choose the program that starts the game.')) : usage ? esc(t('It needs to be started with your game files. Its developer\'s instructions say what to add; put that in its Launch options.')) : wrongDisc ? esc(t('The disc image it was given isn\'t this game\'s, or it\'s missing the game\'s files. Pick your own disc image of the game this recomp is made for.')) : otherBuild ? esc(t('This recomp comes with a program for each version of the game, and the one it started isn\'t for your copy. Choose the program that matches your copy and play again.')) : wrongCopy ? esc(t('Your copy of the game isn\'t the version this recomp is made for. Its developer\'s instructions say which one to use (region and revision).')) : p.said ? esc(p.said) : miss ? esc(tf('It couldn\'t find {file}, part of your copy of the game. Put your game files where its developer\'s instructions say, then play again.', { file: miss[1] })) : esc(p.secs < 5 ? tf('It stopped with code {code} right after it started. That usually means it couldn\'t find your game files or something it needs on this PC.', { code: codeShown }) : tf('It stopped with code {code}.', { code: codeShown }))}</p>
     ${log ? `<div class="sec-h" style="margin:4px 0 6px"><span class="muted" style="font-size:13px">${esc(tf('From {file}', { file: log[0] }))}</span><button type="button" class="linkbtn" data-x="copy">${esc(t('Copy details'))}</button></div><pre class="logbox">${esc(log[1])}</pre>` : ''}
-    <textarea class="field" id="c-note" rows="2" placeholder="${esc(t('What were you doing when it closed? A sentence helps the developer find it.'))}" aria-label="${esc(t('What happened'))}"></textarea>
-    <div class="acts grid2">${evenActs([`<button type="button" class="btn" data-x="folder">${esc(t('Open its folder'))}</button>`, `<button type="button" class="btn${!fix && p.secs < 5 && !goBack && !gameOwn ? ' main' : ''}" data-x="trouble">${esc(t('Troubleshoot'))}</button>`, `<button type="button" class="btn${fix || p.secs < 5 || gameOwn || goBack ? '' : ' main'}" data-x="send">${esc(t('Send it to Ripalda'))}</button>`, `<button type="button" class="btn" data-x="ghreport">${esc(t('Report on GitHub'))}</button>`,
-      modName ? `<button type="button" class="btn" data-x="copy">${esc(t('Copy details'))}</button>` : armProton ? `<button type="button" class="btn main" data-x="geproton">${esc(t('Install GE-Proton'))}</button>` : sac ? `<button type="button" class="btn main" data-x="sac">${esc(t('Open Windows Security'))}</button>` : otherBuild ? `<button type="button" class="btn main" data-x="pickexe">${esc(t('Set Game Executable'))}</button>` : badOpts ? `<button type="button" class="btn main" data-x="clearopts">${esc(t('Clear launch options'))}</button>` : rootFlag ? `<button type="button" class="btn main" data-x="gdr">${esc(t('Pick your game files'))}</button>` : copySetup ? `<button type="button" class="btn main" data-x="copysetup">${esc(t('Set Up Your Game Copy'))}</button>` : twoGpu ? `<button type="button" class="btn main" data-x="fastgpu">${esc(t('Use the Faster Graphics Card'))}</button>` : dotnet ? `<button type="button" class="btn main" data-x="dotnet">${esc(t('Get .NET'))}</button>` : noWrite ? `<button type="button" class="btn main" data-x="manage">${esc(t('Manage'))}</button>` : lookOn ? `<button type="button" class="btn main" data-x="nolook">${esc(t('Play Without the Shader'))}</button>` : glSetting ? `<button type="button" class="btn main" data-x="gset">${esc(t('Game settings'))}</button>` : oldCopies ? `<button type="button" class="btn main" data-x="dllaside">${esc(t('Move Them Aside'))}</button>` : madeOnly && S.easy && S.easy.has(p.id) ? `<button type="button" class="btn main" data-x="copysetup">${esc(t('Set Up Your Game Copy'))}</button>` : dllVC && !oldVulkan ? `<button type="button" class="btn main" data-x="vcredist">${esc(t('Get Visual C++'))}</button>` : dllDX ? `<button type="button" class="btn main" data-x="dxruntime">${esc(t('Get DirectX'))}</button>` : python ? `<button type="button" class="btn main" data-x="python">${esc(t('Get Python'))}</button>` : toolRan ? `<button type="button" class="btn main" data-x="pickexe">${esc(t('Set Game Executable'))}</button>` : usage ? `<button type="button" class="btn main" data-x="opts">${esc(t('Launch options'))}</button>` : goBack ? `<button type="button" class="btn main" data-x="goback">${esc(tf('Go Back to {version}', { version: goBack }))}</button>` : a ? `<button type="button" class="btn${gameOwn ? ' main' : ''}" data-x="report">${esc(t('Report to the Developer'))}</button>` : `<button type="button" class="btn" data-x="copy">${esc(t('Copy details'))}</button>`, plainExit ? `<button type="button" class="btn" data-x="mine">${esc(t('I Closed It Myself'))}</button>` : '', `<button type="button" class="btn" data-x="no">${esc(t('Close'))}</button>`])}</div>`, async (x, close) => {
+    ${noReports(a) ? `<div class="known-fix no-reports" role="note"><b>${esc(t('No Reports for This Game'))}</b><span dir="auto">${esc(t('Its developer doesn\'t take reports for games run from a launcher.'))}</span></div>` : `<textarea class="field" id="c-note" rows="2" placeholder="${esc(t('What were you doing when it closed? A sentence helps the developer find it.'))}" aria-label="${esc(t('What happened'))}"></textarea>`}
+    <div class="acts grid2">${evenActs([`<button type="button" class="btn" data-x="folder">${esc(t('Open its folder'))}</button>`, `<button type="button" class="btn${!fix && p.secs < 5 && !goBack && !gameOwn ? ' main' : ''}" data-x="trouble">${esc(t('Troubleshoot'))}</button>`, noReports(a) || !ours ? '' : `<button type="button" class="btn${fix || p.secs < 5 || gameOwn || goBack ? '' : ' main'}" data-x="send">${esc(t('Send it to Ripalda'))}</button>`, noReports(a) ? '' : `<button type="button" class="btn" data-x="ghreport">${esc(t('Report on GitHub'))}</button>`,
+      modName ? `<button type="button" class="btn" data-x="copy">${esc(t('Copy details'))}</button>` : armProton ? `<button type="button" class="btn main" data-x="geproton">${esc(t('Install GE-Proton'))}</button>` : sac ? `<button type="button" class="btn main" data-x="sac">${esc(t('Open Windows Security'))}</button>` : otherBuild ? `<button type="button" class="btn main" data-x="pickexe">${esc(t('Set Game Executable'))}</button>` : badOpts ? `<button type="button" class="btn main" data-x="clearopts">${esc(t('Clear launch options'))}</button>` : rootFlag ? `<button type="button" class="btn main" data-x="gdr">${esc(t('Pick your game files'))}</button>` : copySetup ? `<button type="button" class="btn main" data-x="copysetup">${esc(t('Set Up Your Game Copy'))}</button>` : twoGpu ? `<button type="button" class="btn main" data-x="fastgpu">${esc(t('Use the Faster Graphics Card'))}</button>` : dotnet ? `<button type="button" class="btn main" data-x="dotnet">${esc(t('Get .NET'))}</button>` : noWrite ? `<button type="button" class="btn main" data-x="manage">${esc(t('Manage'))}</button>` : lookOn ? `<button type="button" class="btn main" data-x="nolook">${esc(t('Play Without the Shader'))}</button>` : glSetting ? `<button type="button" class="btn main" data-x="gset">${esc(t('Game settings'))}</button>` : oldCopies ? `<button type="button" class="btn main" data-x="dllaside">${esc(t('Move Them Aside'))}</button>` : madeOnly && S.easy && S.easy.has(p.id) ? `<button type="button" class="btn main" data-x="copysetup">${esc(t('Set Up Your Game Copy'))}</button>` : dllVC && !oldVulkan ? `<button type="button" class="btn main" data-x="vcredist">${esc(t('Get Visual C++'))}</button>` : dllDX ? `<button type="button" class="btn main" data-x="dxruntime">${esc(t('Get DirectX'))}</button>` : python ? `<button type="button" class="btn main" data-x="python">${esc(t('Get Python'))}</button>` : toolRan ? `<button type="button" class="btn main" data-x="pickexe">${esc(t('Set Game Executable'))}</button>` : usage ? `<button type="button" class="btn main" data-x="opts">${esc(t('Launch options'))}</button>` : goBack ? `<button type="button" class="btn main" data-x="goback">${esc(tf('Go Back to {version}', { version: goBack }))}</button>` : noReports(a) ? '' : a ? `<button type="button" class="btn${gameOwn ? ' main' : ''}" data-x="report">${esc(t('Report to the Developer'))}</button>` : `<button type="button" class="btn" data-x="copy">${esc(t('Copy details'))}</button>`, plainExit ? `<button type="button" class="btn" data-x="mine">${esc(t('I Closed It Myself'))}</button>` : '', `<button type="button" class="btn" data-x="no">${esc(t('Close'))}</button>`])}</div>`, async (x, close) => {
     if (x.dataset.x === 'copysetup') { close(); delete S.setup[p.id]; setupModal(p.id); }
     if (x.dataset.x === 'dllaside') { try { const moved = await invoke('dll_aside', { id: p.id }); close(); toast(moved.length ? tf('Moved aside: {files}. Press Play to try it.', { files: moved.join(', ') }) : t('Nothing needed moving.')); } catch (e) { fail(e); } }
     if (x.dataset.x === 'fastgpu') { try { await invoke('prefer_fast_gpu', { id: p.id }); close(); toast(t('It starts on the faster graphics card from now on. Press Play to try it.')); } catch (e) { fail(e); } }
@@ -10281,7 +10393,7 @@ async function troubleshootModal(id, lastCode) {
   const m = modal(`<div class="ts-h"><h2>${esc(tf('Troubleshoot {name}', { name }))}</h2><span class="bh-tag">${esc(t('Beta'))}</span></div>
     <p class="muted">${esc(t('What could keep it from starting, and a fix where there is one.'))}</p>
     <div class="ts-list" id="ts-list"></div>
-    <div class="acts grid2"><button type="button" class="btn" data-x="again">${esc(t('Check Again'))}</button><button type="button" class="btn main" data-x="send">${esc(t('Send to the Developer'))}</button></div>`, async (x, close) => {
+    <div class="acts grid2"><button type="button" class="btn" data-x="again">${esc(t('Check Again'))}</button>${noReports(byId(id)) ? '' : `<button type="button" class="btn main" data-x="send">${esc(t('Send to the Developer'))}</button>`}</div>`, async (x, close) => {
     if (x.dataset.x === 'again') return run();
     if (x.dataset.x === 'fix') { const c = checks[Number(x.dataset.i)]; close(); try { await TS_FIX[c.fix][1](id); } catch (e) { fail(e); } return; }
     if (x.dataset.x === 'send') {
@@ -10603,6 +10715,9 @@ async function act(el, e) {
       renderSide();
       return render(true);
     }
+    // A build's Open on Downloads: its game's page with the build's window on top. A build that ended
+    // between the row being drawn and the click has no window left, so only the page opens.
+    case 'build-open': go('game', id); if ((S.setupJobs || {})[id]) setupModal(id); return;
     case 'dl-resume': return resumeDl(id);
     case 'play': return playGame(id);
     case 'stop': return invoke('stop', { id });
