@@ -12,7 +12,7 @@ function harness(library, setup, due) {
   const block = app.slice(app.indexOf('// Builds after an update:'), app.indexOf('async function toggleRebuildAfterUpdate'));
   const updateGame = app.match(/^function updateGame\([^]*?^}/m)[0];
   const log = { runs: [], toasts: [], windows: [], downloads: [] };
-  const S = { library, setup, setupJobs: {}, running: new Set(), jobs: {}, updates: {} };
+  const S = { library, setup, setupJobs: {}, running: new Set(), uninstalling: new Set(), jobs: {}, updates: {} };
   const SU = { stage: 'steps' };
   const startInstall = (id) => { log.downloads.push(id); S.jobs[id] = { id, phase: 'download' }; return Promise.resolve(); };
   const names = ['S', 'SU', 'loadSetup', 'updateBuildDue', 'prepBlocked', 'newPrepOpts', 'invoke', 'toast', 'tf', 't', 'esc', 'cleanMsg', 'byId', 'render', 'updateBuildModal', 'parentId', 'startInstall', 'window'];
@@ -25,7 +25,7 @@ function harness(library, setup, due) {
   api.landed = async (id) => { delete S.jobs[id]; await api.afterUpdate(id, id); };
   // Its build is over: as the setup event does.
   api.built = (id) => { S.building = null; delete S.setupJobs[id]; api.nextInLine(); };
-  return { api, log, S };
+  return { api, log, S, SU };
 }
 const settle = () => new Promise((ok) => setTimeout(ok, 0));
 const copy = (path) => ({ copy: path, inputs: [] });
@@ -137,6 +137,23 @@ test('a queued build waits while another setup runs', async () => {
   assert.deepEqual(log.runs, [['setup_copy', 'a']]);
 });
 
+test('a queued build starts after a build that was hidden mid-run, once that one is over', async () => {
+  const { api, log, SU } = harness({ a: {} }, { a: copy('/g/a') }, new Set(['a']));
+  // Run in Background: the window is gone, and its stage still says it was running.
+  Object.assign(SU, { stage: 'run', el: null });
+  api.queueBuild('a');
+  await api.pumpBuilds();
+  assert.deepEqual(log.runs, [['setup_copy', 'a']]);
+});
+
+test('a queued build waits while the setup window runs a build', async () => {
+  const { api, log, SU } = harness({ a: {} }, { a: copy('/g/a') }, new Set(['a']));
+  Object.assign(SU, { stage: 'run', el: {} });
+  api.queueBuild('a');
+  await api.pumpBuilds();
+  assert.deepEqual(log.runs, []);
+});
+
 test('with it on, a game that has to ask something first waits for Play', async () => {
   const asks = { copy: '/g/a', inputs: [], prepare_options: [{ id: 'fsr', new: true }] };
   const { api, log } = harness({ a: { rebuild_after_update: true } }, { a: asks }, new Set(['a']));
@@ -152,6 +169,6 @@ test('the switch is per game, in its Manage tab, and Settings has none', () => {
   assert.match(app, /data-act="rebuild-up" data-id="\$\{esc\(id\)\}"/);
   assert.match(app, /aria-checked="\$\{!!inst\.rebuild_after_update\}"/);
   assert.doesNotMatch(app, /sw\('rebuild_after_update'/);
-  assert.match(app, /else if \(S\.easy\.has\(id\) && wasInstalled\) afterUpdate\(id, name\);/);
+  assert.match(app, /if \(S\.easy\.has\(id\) && wasInstalled\) afterUpdate\(id, name\);/);
   assert.doesNotMatch(app, /build-now|buildNow/);
 });

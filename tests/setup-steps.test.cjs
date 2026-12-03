@@ -68,6 +68,77 @@ test('the copy box keeps the same buttons empty or filled', () => {
   assert.doesNotMatch(filled, /data-ss="clear"/, 'choosing again is how the copy changes');
 });
 
+// A Switch recomp whose input takes only a folder (exefs and romfs): its picker shows no .nsp, so
+// the box says why. Only the manifest's formats decide it.
+const FOLDER_HINT = /<span class="ss-hint">This game takes a folder, not a file\.<\/span>/;
+const SWITCH_FILES = () => ({ type: 'file', exts: ['xci', 'nsp', 'nup', 'nca'], folder: false });
+const folderInput = (x) => Object.assign({ id: 'base', label: 'The folder with exefs and romfs', role: 'game', file: false, folder: true, active: true, path: null, extensions: [] }, x);
+const named = (inputs) => ({ needs: 'x', kind: '', inputs, prepare_options: [] });
+// The whole window (stepsShell) draws the game's media too.
+const withMedia = (extra) => context({}, Object.assign({ MediaArt: require('../ui/media-art.js') }, extra));
+
+test('an input that takes only a folder says so in its box, under its label', () => {
+  const c = context();
+  const html = c.stepsView('g', named([folderInput()]), {}, { name: 'R', game: 'G' });
+  assert.match(html, FOLDER_HINT);
+  assert.match(html, /<span title="The folder with exefs and romfs">The folder with exefs and romfs<\/span>/);
+});
+
+test('an input that takes a file or a folder has no folder hint', () => {
+  const c = context();
+  const either = folderInput({ file: true, extensions: ['nsp', 'xci'] });
+  const html = c.stepsView('g', named([either]), {}, { name: 'R', game: 'G' });
+  assert.doesNotMatch(html, FOLDER_HINT);
+  assert.match(html, /<span class="fmt">\.nsp<\/span>/);
+});
+
+test('the folder hint goes once a folder is chosen', () => {
+  const c = context();
+  const html = c.stepsView('g', named([folderInput({ path: '/r/switch/Game' })]), {}, { name: 'R', game: 'G' });
+  assert.doesNotMatch(html, FOLDER_HINT);
+});
+
+test('a folder-only row among several says it takes a folder too', () => {
+  const c = context();
+  const su = named([folderInput(), disc(2)]);
+  const html = c.stepsView('g', su, {}, { name: 'R', game: 'G' });
+  assert.match(html, /<div class="ss-row"><span class="st">.*?<b>The folder with exefs and romfs<\/b><div class="line"><span class="ss-hint">/);
+});
+
+test('a folder-only update row says "This takes a folder", not "This game"', () => {
+  const c = context();
+  const update = folderInput({ id: 'upd', label: 'The update, extracted', role: 'update' });
+  const html = c.stepsView('g', named([folderInput(), update]), {}, { name: 'R', game: 'G' });
+  assert.match(html, /<b>The update, extracted<\/b><div class="line"><span class="ss-hint">This takes a folder, not a file\.<\/span>/);
+});
+
+test('a folder-only copy shows none of its console\'s file types', () => {
+  const c = context({}, { copyFormats: SWITCH_FILES });
+  const su = { needs: 'The folder with exefs and romfs', kind: 'folder', copy: null, inputs: [], prepare_options: [] };
+  const html = c.stepsView('g', su, {}, { name: 'R', game: 'G' });
+  assert.match(html, FOLDER_HINT);
+  assert.doesNotMatch(html, /\.nsp/);
+});
+
+test('the drop area asks for a folder when that is all the copy takes', () => {
+  const c = withMedia();
+  const html = c.stepsShell('g', named([folderInput()]), {}, { name: 'R', game: 'G' }, false);
+  assert.match(html, /<b>Drop your game&#39;s folder here<\/b>/);
+});
+
+test('the drop area still asks for a folder when the game needs an update too', () => {
+  const c = withMedia({ copyFormats: SWITCH_FILES, copyDrop: () => 'Drop your game file here' });
+  const update = { id: 'upd', label: 'The update', role: 'update', file: true, active: true, path: null, extensions: ['nsp'] };
+  const html = c.stepsShell('g', named([folderInput(), update]), {}, { name: 'R', game: 'G' }, false);
+  assert.match(html, /<b>Drop your game&#39;s folder here<\/b>/);
+});
+
+test('Big Picture shows the same folder hint', () => {
+  const c = withMedia();
+  const html = c.stepsShell('g', named([folderInput()]), {}, { name: 'R', game: 'G' }, true);
+  assert.match(html, FOLDER_HINT);
+});
+
 test('a required extra that is off holds Set Up, and marks the Extras step', () => {
   const c = context();
   const su = copy({ copy: '/roms/G.iso', prepare_options: [vs(false)] });
@@ -90,10 +161,16 @@ test('the last step says what Set Up starts, in the developer\'s words', () => {
   assert.match(html, /<span>Builds into<\/span><b>\/home\/p\/Games\/Hop<\/b>/);
 });
 
-test('shared keys are their own group and say they are kept once', () => {
+test('keys are their own group; only a shared key says it is kept once', () => {
   const c = context();
-  const su = { needs: 'x', kind: '', inputs: [{ id: 'base', label: 'Your game', role: 'game', file: true, active: true, path: '/g.nsp' }, { id: 'prod', label: 'prod.keys', role: 'key', shared: 'switch.prod-keys', file: true, active: true, path: 'kept' }], prepare_options: [] };
-  const html = c.stepsView('g', su, {}, { name: 'R' });
+  const base = { id: 'base', label: 'Your game', role: 'game', file: true, active: true, path: '/g.nsp' };
+  const prod = { id: 'prod', label: 'prod.keys', role: 'key', file: true, extensions: ['keys'], active: true, path: '/me/prod.keys' };
+  const own = c.stepsView('g', { needs: 'x', kind: '', inputs: [base, prod], prepare_options: [] }, {}, { name: 'R' });
+  assert.match(own, /<p class="ss-cap">Keys<\/p>/);
+  assert.match(own, /class="ss-box on"/, 'the copy keeps its big box beside a key row');
+  assert.doesNotMatch(own, /ss-src shared/);
+  const common = { id: 'common', label: 'common.key', role: 'key', shared: 'wiiu.common-key', file: true, active: true, path: 'kept' };
+  const html = c.stepsView('g', { needs: 'x', kind: '', inputs: [base, common], prepare_options: [] }, {}, { name: 'R' });
   assert.match(html, /<p class="ss-cap">Keys <i>/);
   assert.match(html, /<span class="ss-src shared">Already on this PC<\/span>/);
 });

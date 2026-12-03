@@ -3,8 +3,12 @@
 //! The window (ui/) asks for things through the commands at the bottom; long jobs (downloads,
 //! games running) report back through events: `install` with a Progress, `game` when one starts
 //! or closes.
+// Android builds leave out the Windows, Linux and macOS ways of unpacking and setting up games.
+#![cfg_attr(mobile, allow(dead_code, unused_assignments))]
 
 pub mod ach;
+#[cfg(target_os = "android")]
+pub mod android;
 pub mod adopt;
 pub mod xex;
 mod appimage;
@@ -21,6 +25,7 @@ pub mod display;
 pub mod dllcheck;
 pub mod discord;
 pub mod dlss;
+mod ech;
 pub mod extract;
 pub mod files;
 pub mod gamefiles;
@@ -31,8 +36,12 @@ pub mod info;
 pub mod inputs;
 pub mod ingame;
 pub mod install;
+pub mod launch_options;
+pub mod launchbox;
 pub mod library;
+pub mod one_road;
 pub mod library_convert;
+pub mod logs_zip;
 pub mod looks;
 pub mod mac_update;
 pub mod manage;
@@ -41,30 +50,49 @@ pub mod media;
 pub mod mods;
 pub mod net;
 pub mod nup;
+#[cfg(desktop)]
 pub mod pads;
+#[cfg(mobile)]
+#[path = "pads_mobile.rs"]
+pub mod pads;
+#[cfg(mobile)]
+pub mod mobile;
+#[cfg(mobile)]
+#[allow(unused_imports)]
+use mobile::*;
 #[cfg(target_os = "linux")]
 pub mod plain;
-pub mod own_setup;
+mod repick;
 pub mod ghinfo;
 pub mod ping;
 pub mod plugins;
 pub mod push;
+pub mod prof;
 pub mod profile;
 pub mod proton;
 pub mod secret;
 pub mod setup_state;
 #[cfg(test)]
 mod setup_window_tests;
+#[cfg(test)]
+mod play_program_tests;
 pub mod sysenv;
+mod play_host;
 pub mod sysneeds;
+mod test_control;
 mod emus;
 pub mod roms;
+pub mod phone_copies;
 pub mod saves;
 pub mod setup_temp;
 pub mod shortcuts;
 pub mod steam_sync;
 pub mod swap;
 pub mod trail;
+#[cfg(desktop)]
+pub mod tray;
+#[cfg(mobile)]
+#[path = "tray_mobile.rs"]
 pub mod tray;
 mod update_download;
 mod update_launch;
@@ -78,7 +106,6 @@ pub mod win;
 pub mod autostart;
 #[cfg(windows)]
 mod game_window;
-mod installer;
 
 use catalog::Release;
 use install::Progress;
@@ -115,9 +142,15 @@ impl From<reqwest::Error> for Error {
                 Some(h) => Error::Net(format!("{h} took too long to answer. Try again in a minute.")),
                 None => Error::Net("A site took too long to answer. Try again in a minute.".into()),
             }
+        } else if e.is_connect() && net::tls_failed(&e) {
+            // Something answered, but not with a secure connection: whatever stepped in between
+            // the player and the site (a proxy too, when there is one) is what to look at.
+            // Checking their connection or waiting wouldn't help.
+            let h = site.unwrap_or_else(|| "the site".into());
+            Error::Net(format!("Couldn't open a secure connection to {h}. Something on your network or PC may be blocking it: a router's security filter, an antivirus or a VPN."))
         } else if e.is_connect() && net::proxy_shown().is_some() {
             // Through a proxy that didn't answer: that's what to check, not the site.
-            Error::Net(format!("Couldn't reach the proxy {}. Check it in Settings → Network, or turn the proxy off.", net::proxy_shown().unwrap_or_default()))
+            Error::Net(format!("Couldn't reach the proxy {}. Check it in Settings → Networking, or turn the proxy off.", net::proxy_shown().unwrap_or_default()))
         } else if e.is_connect() {
             match site {
                 Some(h) => Error::Net(format!("Couldn't reach {h}. Check your connection, or try again in a minute.")),
@@ -226,6 +259,9 @@ pub struct App {
     download_slot: Arc<tokio::sync::Semaphore>,
     /// Games being moved to another drive (their folder is briefly in two places).
     moving: Mutex<HashSet<String>>,
+    /// Games whose files are being deleted right now (see `uninstall`). Nothing else may touch
+    /// their folder until that's done: not a sync, a download, a move or a start.
+    uninstalling: Mutex<HashSet<String>>,
     overlay_open: AtomicBool,
     /// Games running with a look on (their screenshots show it).
     looked: Mutex<HashSet<String>>,
@@ -248,8 +284,20 @@ fn str_of<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
-/// Where a game's backups go: beside it, in its library's .backups folder.
-pub(crate) fn backups_dir(g: &Installed) -> PathBuf {
+/// Where a game's backups go (the copies of its saves in `saves` inside): beside it, in its
+/// library's .backups folder. A game kept anywhere else (a folder the player brought it in from,
+/// Program Files, a read-only drive) can sit where the launcher may not write, so its backups go
+/// in the launcher's own folder, which it always can.
+pub(crate) fn backups_dir(app_dir: &Path, g: &Installed) -> PathBuf {
+    if library::in_library(&g.path) {
+        return beside_backups(g);
+    }
+    app_dir.join("backups").join(&g.id)
+}
+
+/// The .backups folder beside a game's folder: a library game's, and where every game's were
+/// kept before (saves::move_all brings them from there).
+pub(crate) fn beside_backups(g: &Installed) -> PathBuf {
     g.path.parent().unwrap_or(Path::new(".")).join(".backups").join(g.path.file_name().unwrap_or_default())
 }
 
@@ -325,13 +373,29 @@ fn catalog_tag(entry: &Value) -> Option<String> {
     entry.get("tag").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string)
 }
 
+/// The release a system's build comes from: a Linux or Mac build can be in a release of its own
+/// (`linux_tag`, `macos_tag`: a project that puts its ports out as separate preview releases; see the
+/// site's docs/backend/35-os-port-updates.md). Otherwise the list's "tag", as for Windows.
+fn catalog_tag_for(entry: &Value, os: &str) -> Option<String> {
+    let own = match os {
+        "linux" => "linux_tag",
+        "macos" => "macos_tag",
+        _ => "",
+    };
+    (!own.is_empty())
+        .then(|| entry.get(own).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string))
+        .flatten()
+        .or_else(|| catalog_tag(entry))
+}
+
 /// Whether an install of `tag` is a version the player picked (`Installed::pinned`: no update is
 /// offered until they go back). The same version again (Reinstall, Change Build) stays as it was
 /// (`have`: the installed tag, and whether it was picked). The newest release, one the launcher
 /// fell back to, or the one the store let out (`store`) is where updates go anyway, so never.
 fn picked_by_player(tag: &str, newest: &str, fell_back: bool, store: Option<&str>, have: (&str, bool)) -> bool {
     let (have_tag, have_pinned) = have;
-    if !have_tag.is_empty() && tag == have_tag {
+    // The installed tag can lack the release's "v" (imported from another launcher).
+    if !have_tag.is_empty() && same_tag(tag, have_tag) {
         return have_pinned;
     }
     if fell_back || tag == newest {
@@ -346,20 +410,46 @@ fn same_tag(a: &str, b: &str) -> bool {
     !a.trim().is_empty() && n(a) == n(b)
 }
 
+/// The release an installed or saved tag names, give or take a "v": a game imported from another
+/// launcher can say 1.0.0 for the release v1.0.0.
+fn release_on<'a>(rels: &'a [Release], tag: &str) -> Option<&'a Release> {
+    rels.iter().find(|r| same_tag(&r.tag_name, tag))
+}
+
+/// A tag as its release spells it, when that's spelled differently (1.0.0 for v1.0.0). None when
+/// it already matches exactly or no release has it.
+fn exact_tag(rels: &[Release], tag: &str) -> Option<String> {
+    release_on(rels, tag).map(|r| r.tag_name.clone()).filter(|t| t != tag)
+}
+
+/// The same file as `old` in GitHub's fresh list (`fresh`), when its developer replaced it under
+/// the same name: same release, same name, a SHA-256 that's there and different from `old`'s.
+fn swapped_file(fresh: &[Release], tag: &str, old: &assets::Asset) -> Option<assets::Asset> {
+    let sha = |a: &assets::Asset| a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).map(str::to_lowercase);
+    let new = fresh.iter().find(|r| r.tag_name == tag)?.assets.iter().find(|a| a.name == old.name)?;
+    let new_sha = sha(new)?;
+    (Some(&new_sha) != sha(old).as_ref()).then(|| new.clone())
+}
+
+/// The release to install instead of one that was taken down: the newest with a build for this PC
+/// (`fits`), stable unless the one taken down was a pre-release, and never the one installed.
+fn replacement<'a>(fresh: &'a [Release], was_pre: bool, have: &str, fits: impl Fn(&Release) -> bool) -> Option<&'a Release> {
+    let r = fresh.iter().filter(|r| !r.draft && (!r.prerelease || was_pre)).find(|r| fits(r))?;
+    (!same_tag(&r.tag_name, have)).then_some(r)
+}
+
+#[cfg_attr(target_os = "android", allow(unreachable_code, unused_variables))]
 async fn do_install(app: &AppHandle, st: &App, id: &str, dir: Option<PathBuf>, tag: Option<String>, file: Option<String>, cancel: Arc<AtomicBool>) -> Res<()> {
+    // Android installs the game's app through Android itself.
+    #[cfg(target_os = "android")]
+    return android::install(app, st, id, tag, cancel).await;
     let picked_tag = tag.is_some();
-    let report = |p: Progress| {
-        let _ = app.emit("install", p);
-    };
+    let report = |p: Progress| tell_install(app, p);
     report(Progress::new(id, "prepare", 0, 0));
     trail::note(format!("Install {id}: getting ready{}", tag.as_deref().map(|t| format!(" ({t})")).unwrap_or_default()));
     let cat = getting_ready(catalog::catalog(&st.http, &st.dir, false), &cancel).await?.data;
     let entry = catalog::app(&cat, id).ok_or_else(|| Error::Msg("This recomp isn't listed anymore.".into()))?.clone();
     let repo = str_of(&entry, "repo").to_string();
-    // A Forgejo project's own setup file, so Easy Setup is ready when the download is in.
-    if catalog::is_forgejo(&repo) {
-        catalog::repo_profile(&st.http, &st.dir, &repo, false).await;
-    }
     // Its project is down and the list says so: the release from the RecompLauncher backup (each
     // file checked against its SHA-256). When the backup can't help, its own releases as usual.
     let backup_ok = catalog::backup_on(&entry);
@@ -405,19 +495,20 @@ async fn do_install(app: &AppHandle, st: &App, id: &str, dir: Option<PathBuf>, t
     let mut fell_back = false;
     // The release the store checked and let out (the list's "tag"): that one, unless the player
     // picked a version. When it's gone from GitHub or has nothing for this system, the usual rules.
-    let listed = catalog_tag(&entry).filter(|_| !from_backup).and_then(|t| rels.iter().find(|r| !r.draft && same_tag(&r.tag_name, &t))).filter(|r| has_build(r));
+    let listed = catalog_tag_for(&entry, os0).filter(|_| !from_backup).and_then(|t| rels.iter().find(|r| !r.draft && same_tag(&r.tag_name, &t))).filter(|r| has_build(r));
     if let (None, Some(r)) = (&tag, listed) {
         if r.tag_name != newest.tag_name {
             trail::note(format!("Install {id}: {} is the version the store let out", r.tag_name));
         }
     }
     let rel = match &tag {
-        Some(t) => rels.iter().find(|r| &r.tag_name == t).ok_or_else(|| Error::Msg(format!("{t} isn't one of its releases.")))?,
+        // Change Build sends the installed tag, which can lack the release's "v".
+        Some(t) => release_on(&rels, t).ok_or_else(|| Error::Msg(format!("{t} isn't one of its releases.")))?,
         None if listed.is_some() => {
             fell_back = true;
             listed.unwrap()
         }
-        None if !has_build(newest) => match rels.iter().filter(|r| !r.draft && (!r.prerelease || newest.prerelease)).find(|r| has_build(r)) {
+        None if !has_build(newest) => match catalog::with_build(&rels, newest, &has_build) {
             Some(r) => {
                 trail::note(format!("Install {id}: {} has no build for this PC, so {} instead", newest.tag_name, r.tag_name));
                 fell_back = true;
@@ -528,11 +619,6 @@ async fn do_install(app: &AppHandle, st: &App, id: &str, dir: Option<PathBuf>, t
         plain::check_drive(&home)?;
     }
 
-    // A recomp that only comes as an installer: Windows only, and never one the store holds.
-    let as_installer = installer::is_installer(&entry) && assets::os_now() == "windows";
-    if as_installer && installer::held(&entry) {
-        return Err(Error::Msg("This release is on hold, so its installer won't be downloaded. Try again later.".into()));
-    }
     // A SourceForge file is only ever installed once the site has checked it: its SHA-256 comes
     // with the release, and the download must match it.
     let sf = catalog::is_sourceforge(&repo);
@@ -574,7 +660,27 @@ async fn do_install(app: &AppHandle, st: &App, id: &str, dir: Option<PathBuf>, t
     }
     // The release it ends up from: the one picked, or a newer one when that was taken down.
     let mut tag_got = rel.tag_name.clone();
-    let mut got = match install::download(&st.http, &asset, &home.join(".downloads"), id, cancel.clone(), &report).await {
+    let first = install::download(&st.http, &asset, &home.join(".downloads"), id, cancel.clone(), &report).await;
+    // The file didn't match the checksum in the release list: its developer may have swapped it
+    // for a new one under the same name after the list was read (the site keeps its copy for a
+    // while). GitHub's own list is asked once, and only a file there with a different checksum is
+    // downloaded again. It is checked against that new checksum, so a bad download still stops.
+    let first = match first {
+        Err(Error::Msg(m)) if !sf && !from_backup && m.contains("checksum doesn't match") => {
+            trail::note(format!("Install {id}: {} didn't match the release list's checksum, asking GitHub for {} again", asset.name, rel.tag_name));
+            let fresh: Vec<Release> = catalog::from_github(&st.http, &st.dir, &repo).await.ok().and_then(|f| serde_json::from_value(f.data).ok()).unwrap_or_default();
+            match swapped_file(&fresh, &rel.tag_name, &asset) {
+                Some(a) => {
+                    trail::note(format!("Install {id}: {} was replaced on GitHub, downloading the new one", a.name));
+                    asset = a;
+                    install::download(&st.http, &asset, &home.join(".downloads"), id, cancel.clone(), &report).await
+                }
+                None => Err(Error::Msg(m)),
+            }
+        }
+        other => other,
+    };
+    let mut got = match first {
         // The file isn't there anymore (the release was changed after its list was read): the
         // release asked for straight from GitHub, and its file for this PC tried once more.
         Err(Error::Msg(m)) if sf && m.contains("checksum doesn't match") => {
@@ -598,7 +704,7 @@ async fn do_install(app: &AppHandle, st: &App, id: &str, dir: Option<PathBuf>, t
             let same = fresh.iter().find(|r| r.tag_name == rel.tag_name);
             let have_tag = st.lib.lock().unwrap().installed.get(id).map(|g| g.tag.clone()).unwrap_or_default();
             let newest_now = if same.is_none() && !pinned && !fresh.is_empty() {
-                fresh.iter().filter(|r| !r.draft && (!r.prerelease || rel.prerelease)).find(|r| assets::pick(&r.assets, os, arch, pattern).is_some()).filter(|r| r.tag_name != have_tag)
+                replacement(&fresh, rel.prerelease, &have_tag, |r| assets::pick(&r.assets, os, arch, pattern).is_some())
             } else {
                 None
             };
@@ -659,62 +765,12 @@ async fn do_install(app: &AppHandle, st: &App, id: &str, dir: Option<PathBuf>, t
     // An update: keep a copy of its saves in its folder first (only the known save folders).
     if let (Some(p), true) = (&prev, backup_first) {
         report(Progress::new(id, "backup", 0, 0));
-        let (g, spots, bdir) = (p.clone(), all_save_spots(st, p), backups_dir(p));
+        let (g, spots, bdir) = (p.clone(), all_save_spots(st, p), backups_dir(&st.dir, p));
         let _ = tokio::task::spawn_blocking(move || manage::backup(&g.path, &saves::files_inside(&spots, &g), &bdir, 5)).await;
     }
 
-    // Only an installer: it waits in the launcher's staging folder for Set Up, which runs it when
-    // the player presses Run Installer. A new game gets its place in the Library (the folder Set
-    // Up suggests); an update keeps everything until its installer has run.
-    if as_installer {
-        report(Progress::new(id, "unpack", 0, 0));
-        let (file, sdir) = (got.file.clone(), installer::staging(&st.dir, id));
-        let setup = tokio::task::spawn_blocking(move || installer::stage(&file, &sdir)).await.map_err(|e| Error::Msg(e.to_string()))??;
-        let _ = std::fs::remove_file(&got.file);
-        {
-            let mut l = st.lib.lock().unwrap();
-            match l.installed.get_mut(id) {
-                Some(g) => {
-                    g.installer_setup = setup.to_string_lossy().to_string();
-                    g.installer_tag = tag_got.clone();
-                    g.asset = asset.name.clone();
-                    g.from_backup = from_backup;
-                }
-                None => {
-                    let rec = Installed {
-                        id: id.into(),
-                        name: str_of(&entry, "name").into(),
-                        repo: repo.clone(),
-                        version: str_of(&entry, "version").into(),
-                        path: target.clone(),
-                        asset: asset.name.clone(),
-                        size: asset.size,
-                        installed_at: now(),
-                        updated_at: now(),
-                        setup_checked: true,
-                        exe_rules: u8::MAX,
-                        look_amount: 50,
-                        installer: true,
-                        installer_setup: setup.to_string_lossy().to_string(),
-                        installer_tag: tag_got.clone(),
-                        from_backup,
-                        ..Default::default()
-                    };
-                    l.put(id, rec);
-                }
-            }
-            l.settings.asked_location = true;
-        }
-        st.save();
-        trail::note(format!("Install {id}: its installer {} is ready for Set Up", setup.file_name().unwrap_or_default().to_string_lossy()));
-        note_download(&st.dir, json!({"id": id, "name": str_of(&entry, "name"), "tag": tag_got, "from": prev.as_ref().map(|p| p.tag.clone()).unwrap_or_default(), "repo": str_of(&entry, "repo"), "size": asset.size, "secs": started.elapsed().as_secs(), "when": now(), "update": prev.is_some(), "verified": got.verified}));
-        st.jobs.lock().unwrap().remove(id);
-        report(Progress::new(id, "done", 1, 1));
-        return Ok(());
-    }
-
     // The settings the player picked on the game's page, put back after the update's files.
-    let kept = prev.as_ref().and_then(|p| profile::find(&p.path, &p.repo, &entry).map(|prof| prof.kept(&p.path))).unwrap_or_default();
+    let kept = prev.as_ref().and_then(|p| profile::find_for(p, &entry).map(|prof| prof.kept(&p.path))).unwrap_or_default();
 
     // Unpacked beside the game's folder first: a full drive or a bad download stops here, with the
     // game untouched.
@@ -780,48 +836,19 @@ async fn do_install(app: &AppHandle, st: &App, id: &str, dir: Option<PathBuf>, t
     if let Some(p) = prev.as_ref().filter(|_| gone > 0) {
         trail::note(format!("Install {id}: {gone} files of {} that {tag_got} no longer has, taken away", p.tag));
     }
-    // A game whose own setup works from a clone of its repo gets one, around the release's files.
-    if boot::Boot::from_entry(&entry).map(|b| b.clone).unwrap_or(false) {
-        report(Progress::new(id, "clone", 0, 0));
-        let (r2, t3, scratch) = (repo.clone(), target.clone(), home.join(".staging").join(format!("{}-repo", folder_name(id))));
-        let cloned = tokio::task::spawn_blocking(move || manage::clone_repo(&r2, &t3, &scratch)).await.map_err(|e| Error::Msg(e.to_string())).and_then(|r| r);
-        if let Err(e) = cloned {
-            return Err(update.undo_after(e));
-        }
-    }
     if !kept.is_empty() {
-        if let Some(prof) = profile::find(&target, &repo, &entry) {
+        if let Some(prof) = profile::find(&target, &tag_got, &entry) {
             prof.restore(&target, &kept);
         }
     }
 
     let exe = exe.or_else(|| install::find_game_exe(&target, os, &names));
     // The catalog's boot profile says which program starts it, unless the player picked one.
-    let boot = boot::Boot::from_entry(&entry).map(|b| b.for_build(os == "windows"));
+    let boot = boot::Boot::from_entry(&entry);
     let exe = match boot.as_ref().and_then(|b| b.start_in(&target)) {
         Some(s) if !picked => Some(s),
         _ => exe,
     };
-    // A release that's an installer for the game it builds (totk.exe): any other program in it is
-    // one of its tools (a shader translator, say), never the game.
-    let exe = match (boot.as_ref().and_then(|b| b.then_name()), exe) {
-        (Some(w), Some(e)) if !picked && e.file_name().map(|n| !boot::name_fits(&w, &n.to_string_lossy())).unwrap_or(true) => None,
-        (_, e) => e,
-    };
-    // A program that has to run once first: the release's installer, or a setup beside the game.
-    // An update keeps a setup beside the game as done; a new installer runs again.
-    let setup = match &boot {
-        Some(b) if !b.is_installer() => b.setup_in(&target),
-        Some(b) => b.setup_near(&target).or_else(|| install::find_setup(&target, os, exe.as_deref().filter(|e| !e.is_absolute()))),
-        None => install::find_setup(&target, os, exe.as_deref().filter(|e| !e.is_absolute())),
-    };
-    // A release that's the game's installer (it builds the game, like TotK-Setup.exe): a new version
-    // has to be built again, so its setup runs on the next Play even though the old build is there.
-    let rebuild = boot.as_ref().map(|b| b.is_installer()).unwrap_or(false) && prev.as_ref().map(|p| p.tag != tag_got).unwrap_or(false);
-    let setup_done = !rebuild && setup.is_some() && prev.as_ref().map(|p| p.setup_done && p.exe.as_ref().map(|e| !e.is_absolute()).unwrap_or(false)).unwrap_or(false);
-    if rebuild && setup.is_some() {
-        trail::note(format!("Install {id}: a new version of its installer, it runs again on the next Play"));
-    }
 
     let mut rec = Installed {
         id: id.into(),
@@ -852,6 +879,8 @@ async fn do_install(app: &AppHandle, st: &App, id: &str, dir: Option<PathBuf>, t
         // What was set up, and on which release, stays through an update: a new release is told
         // apart from the one it was set up on, and builds again on the next Play.
         set_up: prev.as_ref().map(|p| p.set_up.clone()).unwrap_or_default(),
+        // A build cut short before the update still has to be built again after it.
+        build_cut: prev.as_ref().is_some_and(|p| p.build_cut),
         upgrade: prev.as_ref().and_then(|p| p.upgrade.clone()),
         setup_inputs: prev.as_ref().map(|p| p.setup_inputs.clone()).unwrap_or_default(),
         unpacked_from: prev.as_ref().map(|p| p.unpacked_from.clone()).unwrap_or_default(),
@@ -870,14 +899,13 @@ async fn do_install(app: &AppHandle, st: &App, id: &str, dir: Option<PathBuf>, t
         look_amount: prev.as_ref().map(|p| p.look_amount).unwrap_or(50),
         cloud: prev.as_ref().and_then(|p| p.cloud),
         save_place: prev.as_ref().and_then(|p| p.save_place.clone()),
+        save_override: prev.as_ref().and_then(|p| p.save_override.clone()),
         more_save_places: prev.as_ref().map(|p| p.more_save_places.clone()).unwrap_or_default(),
         cover_file: prev.as_ref().and_then(|p| p.cover_file.clone()),
         hero_file: prev.as_ref().and_then(|p| p.hero_file.clone()),
         logo_file: prev.as_ref().and_then(|p| p.logo_file.clone()),
         icon_file: prev.as_ref().and_then(|p| p.icon_file.clone()),
         art_edit: prev.as_ref().map(|p| p.art_edit.clone()).unwrap_or_default(),
-        setup,
-        setup_done,
         setup_checked: true,
         exe_rules: if prev.as_ref().map(|p| p.exe_rules == u8::MAX).unwrap_or(false) { u8::MAX } else { install::EXE_RULES },
         mode: prev.as_ref().map(|p| p.mode).unwrap_or_default(),
@@ -886,18 +914,21 @@ async fn do_install(app: &AppHandle, st: &App, id: &str, dir: Option<PathBuf>, t
         // The version it came from, for "go back" after a bad update. A version the player picked
         // (going back, or an older one on purpose) isn't an update, so there's nothing to go back to.
         prev_tag: if picked_tag { String::new() } else { prev.as_ref().map(|p| if !p.tag.is_empty() && p.tag != tag_got { p.tag.clone() } else { p.prev_tag.clone() }).unwrap_or_default() },
-        installer: false,
-        installer_setup: String::new(),
-        installer_tag: String::new(),
         boot_hash: prev.as_ref().map(|p| p.boot_hash.clone()).unwrap_or_default(),
+        one_road: prev.as_ref().map(|p| p.one_road.clone()).unwrap_or_default(),
+        // A new release: the copies kept for the old one don't apply (kept again from the catalog).
+        release_file: None,
+        ours_file: None,
         unpacked: prev.as_ref().map(|p| p.unpacked).unwrap_or(false),
         from_appimage: prev.as_ref().map(|p| p.from_appimage.clone()).unwrap_or_default(),
         input_checks: prev.as_ref().map(|p| p.input_checks.clone()).unwrap_or_default(),
     };
     {
         let mut l = st.lib.lock().unwrap();
-        // Skip Easy Setup ticked before it was installed: from now on it's the game's own mode.
-        if prev.is_none() && take_skip_choice(&mut l.settings.ui, id) {
+        // Skip Easy Setup ticked before it was installed, or on for every game in Settings: from
+        // now on it's the game's own mode. A game installed under the Settings switch then stays
+        // the player's when the switch goes off, instead of asking for their copy.
+        if prev.is_none() && fresh_install_skips(&mut l.settings.ui, id) {
             rec.mode = library::SetupMode::Own;
         }
         l.put(id, rec);
@@ -1095,6 +1126,15 @@ async fn play_reports(st: State<'_, App>, id: String, force: Option<bool>) -> Re
     Ok(v)
 }
 
+/// How many people want a recomp (saved it, or wait for its Notify Me email), for the buttons on its
+/// page. 0 when the website can't say: it can't be reached and nothing is kept yet, it's an older site
+/// without the count, or it doesn't list that recomp.
+#[tauri::command]
+async fn want_count(st: State<'_, App>, id: String) -> Res<u64> {
+    let got = catalog::interest(&st.http, &st.dir, &id).await;
+    Ok(got.map(|f| catalog::interest_n(&f.data)).unwrap_or(0))
+}
+
 /// Finished downloads, newest first, for the Downloads page.
 fn note_download(dir: &Path, rec: Value) {
     let p = dir.join("downloads.json");
@@ -1120,10 +1160,41 @@ fn human(b: u64) -> String {
     }
 }
 
+/// The last thing each install told the page, and when: the page asks for it again (install_jobs)
+/// when it has heard nothing for a while, so a message it missed (Big Picture in Steam's Game Mode,
+/// #716) doesn't leave it on "Getting ready" for good.
+static INSTALL_SEEN: Mutex<Option<HashMap<String, (Progress, Instant)>>> = Mutex::new(None);
+
+/// How long an install's ending is kept for a page that missed it.
+const INSTALL_ENDED_KEPT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Tells the page how an install is getting on, and keeps it for install_jobs.
+fn tell_install(app: &AppHandle, p: Progress) {
+    INSTALL_SEEN.lock().unwrap().get_or_insert_with(HashMap::new).insert(p.id.clone(), (p.clone(), Instant::now()));
+    let _ = app.emit("install", p);
+}
+
+/// Where each install is: the last word of each running one ("prepare" before it has said any), and
+/// how each that ended in the last two minutes ended.
+fn install_states(live: &[String], seen: &HashMap<String, (Progress, Instant)>) -> Vec<Progress> {
+    let mut out: Vec<Progress> = live.iter().map(|id| seen.get(id).map(|(p, _)| p.clone()).unwrap_or_else(|| Progress::new(id, "prepare", 0, 0))).collect();
+    out.extend(seen.iter().filter(|(id, (_, at))| !live.contains(id) && at.elapsed() < INSTALL_ENDED_KEPT).map(|(_, (p, _))| p.clone()).filter(|p| matches!(p.phase, "done" | "error" | "cancelled" | "paused")));
+    out
+}
+
+#[tauri::command]
+fn install_jobs(st: State<'_, App>) -> Vec<Progress> {
+    let live: Vec<String> = st.jobs.lock().unwrap().keys().cloned().collect();
+    let mut seen = INSTALL_SEEN.lock().unwrap();
+    let seen = seen.get_or_insert_with(HashMap::new);
+    seen.retain(|id, (_, at)| live.contains(id) || at.elapsed() < INSTALL_ENDED_KEPT);
+    install_states(&live, seen)
+}
+
 #[tauri::command]
 async fn install(app: AppHandle, st: State<'_, App>, id: String, dir: Option<String>, tag: Option<String>, file: Option<String>) -> Res<()> {
-    if st.moving.lock().unwrap().contains(&id) {
-        return Err(Error::Msg(MOVING.into()));
+    if let Some(why) = files_busy(&st, &id) {
+        return Err(Error::Msg(why.into()));
     }
     let cancel = Arc::new(AtomicBool::new(false));
     {
@@ -1134,12 +1205,28 @@ async fn install(app: AppHandle, st: State<'_, App>, id: String, dir: Option<Str
         install::unpause(&id);
         install::resumed(&id);
         jobs.insert(id.clone(), cancel.clone());
+        // How the last install of it ended is old news now.
+        if let Some(seen) = INSTALL_SEEN.lock().unwrap().as_mut() {
+            seen.remove(&id);
+        }
     }
     let dir = dir.filter(|d| !d.is_empty()).map(PathBuf::from);
     let app2 = app.clone();
     tauri::async_runtime::spawn(async move {
         let st = app2.state::<App>();
-        let r = do_install(&app2, &st, &id, dir, tag.filter(|t| !t.is_empty()), file.filter(|f| !f.is_empty()), cancel).await;
+        // In a task of its own: one that panics ends as an error the page hears about, not as a job
+        // that stays "Getting ready" until the launcher closes (#716).
+        let inner = {
+            let (app3, id) = (app2.clone(), id.clone());
+            tauri::async_runtime::spawn(async move {
+                let st = app3.state::<App>();
+                do_install(&app3, &st, &id, dir, tag.filter(|t| !t.is_empty()), file.filter(|f| !f.is_empty()), cancel).await
+            })
+        };
+        let r = inner.await.unwrap_or_else(|e| {
+            trail::note(format!("Install {id}: stopped unexpectedly ({e})"));
+            Err(Error::Msg("The install stopped unexpectedly. Try again, and if it happens again, report it with launcher-trail.log attached.".into()))
+        });
         // Windows refusing a file (access denied) says only that: what it usually means, and what
         // to do about it.
         let r = r.map_err(|e| match e {
@@ -1187,17 +1274,17 @@ async fn install(app: AppHandle, st: State<'_, App>, id: String, dir: Option<Str
             Ok(()) => trail::note(format!("Install {id}: done")),
             Err(Error::Msg(m)) if m == "PAUSED" => {
                 trail::note(format!("Install {id}: paused"));
-                let _ = app2.emit("install", Progress::new(&id, "paused", 0, 0));
+                tell_install(&app2, Progress::new(&id, "paused", 0, 0));
             }
             Err(Error::Cancelled) => {
                 trail::note(format!("Install {id}: cancelled"));
-                let _ = app2.emit("install", Progress::new(&id, "cancelled", 0, 0));
+                tell_install(&app2, Progress::new(&id, "cancelled", 0, 0));
             }
             Err(e) => {
                 trail::note(format!("Install {id}: {e}"));
                 let mut p = Progress::new(&id, "error", 0, 0);
                 p.msg = Some(e.to_string());
-                let _ = app2.emit("install", p);
+                tell_install(&app2, p);
             }
         }
     });
@@ -1212,7 +1299,7 @@ async fn release_builds(st: State<'_, App>, id: String) -> Res<Value> {
     let entry = catalog::app(&cat, &id).ok_or_else(|| Error::Msg("This recomp isn't listed anymore.".into()))?.clone();
     let rels: Vec<Release> = serde_json::from_value(catalog::releases(&st.http, &st.dir, str_of(&entry, "repo"), false).await?.data)?;
     let have = st.lib.lock().unwrap().installed.get(&id).map(|g| (g.tag.clone(), g.asset.clone())).unwrap_or_default();
-    let rel = rels.iter().find(|r| r.tag_name == have.0).or_else(|| catalog::latest(&rels)).ok_or_else(|| Error::Msg("It has no releases yet.".into()))?;
+    let rel = release_on(&rels, &have.0).or_else(|| catalog::latest(&rels)).ok_or_else(|| Error::Msg("It has no releases yet.".into()))?;
     let os = os_for(&st, &entry, &id);
     let pattern = entry.get("assets").and_then(|a| a.get(os)).and_then(Value::as_str);
     let arch = assets::arch_now();
@@ -1257,8 +1344,251 @@ fn download_limits(mb: f64, slow_playing: bool) {
     install::set_limits((mb.max(0.0) * 1048576.0) as u64, slow_playing);
 }
 
+/// Holds a game in `App::uninstalling` while `uninstall` runs. Dropped on every way out of it,
+/// an error or a panic included, so the game is never left marked as going.
+struct Uninstalling<'a>(&'a App, String);
+
+impl Drop for Uninstalling<'_> {
+    fn drop(&mut self) {
+        self.0.uninstalling.lock().unwrap().remove(&self.1);
+    }
+}
+
+/// Marks a game as being uninstalled, or None when it already is (a second Uninstall while the
+/// first one still deletes its folder).
+fn start_uninstalling<'a>(st: &'a App, id: &str) -> Option<Uninstalling<'a>> {
+    let fresh = st.uninstalling.lock().unwrap().insert(id.to_string());
+    fresh.then(|| Uninstalling(st, id.to_string()))
+}
+
+/// Whether a game (or the recomp that one game of several belongs to) is being uninstalled.
+pub(crate) fn uninstalling(st: &App, id: &str) -> bool {
+    let recomp = games::split(id).map(|(r, _)| r);
+    let set = st.uninstalling.lock().unwrap();
+    set.contains(id) || recomp.is_some_and(|r| set.contains(r))
+}
+
+/// Why a game's folder can't be used right now: it's being moved to another drive, or being
+/// uninstalled. None when it's free.
+pub(crate) fn files_busy(st: &App, id: &str) -> Option<&'static str> {
+    if st.moving.lock().unwrap().contains(id) {
+        return Some(MOVING);
+    }
+    if uninstalling(st, id) {
+        return Some(UNINSTALLING);
+    }
+    None
+}
+
+/// Android: the Library brought in line with the games installed on the device. True when it changed.
 #[tauri::command(async)]
-fn uninstall(st: State<'_, App>, id: String, delete_files: bool, run_uninstaller: Option<bool>, keep_saves: Option<bool>) -> Res<Value> {
+fn android_sync(st: State<'_, App>) -> bool {
+    #[cfg(target_os = "android")]
+    return android::sync(&st);
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = st;
+        false
+    }
+}
+
+/// Android: whether All files access is allowed, which cloud saves need for games that keep their
+/// saves in shared storage: `{granted}`. Never on a PC, which needs no such thing.
+#[tauri::command(async)]
+fn android_files_access() -> Res<Value> {
+    #[cfg(target_os = "android")]
+    return android::files_access();
+    #[cfg(not(target_os = "android"))]
+    Ok(json!({ "granted": true }))
+}
+
+/// Android, Easy Setup: the player's own copies of the list's games found on the phone, offered
+/// in Android's file picker (`android::copies`). `look`: look through the phone again. Never on a
+/// PC, whose Easy Setup is the game's own.
+#[tauri::command]
+async fn android_copies(st: State<'_, App>, look: bool) -> Res<Value> {
+    #[cfg(target_os = "android")]
+    return android::copies(&st, look).await;
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (st, look);
+        Ok(json!({ "access": false, "looked": false, "files": [] }))
+    }
+}
+
+/// Android, the Saves tab: what the account keeps in cloud saves, a PC's copies too, which the
+/// phone only shows (`cloud::account_saves`). Never on a PC, whose Saves page is its own.
+#[tauri::command]
+async fn android_cloud_saves(app: AppHandle) -> Res<Value> {
+    #[cfg(target_os = "android")]
+    return cloud::account_saves(&app).await;
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(json!({ "games": [] }))
+    }
+}
+
+/// Android, Settings > Copy Logs: the newest part of the launcher's own record of what it did
+/// (`trail`), for the player to paste to the developer. A test build writes nothing to Android's
+/// log, so this is what shows where something stopped. Never on a PC, whose reports carry it.
+#[tauri::command(async)]
+fn android_log() -> Res<String> {
+    #[cfg(target_os = "android")]
+    return Ok(trail::tail(120_000).unwrap_or_default());
+    #[cfg(not(target_os = "android"))]
+    Ok(String::new())
+}
+
+/// Android: opens Android's All files access page for the launcher.
+#[tauri::command(async)]
+fn android_ask_files_access() -> Res<Value> {
+    #[cfg(target_os = "android")]
+    return android::ask_files_access();
+    #[cfg(not(target_os = "android"))]
+    Ok(json!({ "granted": true }))
+}
+
+/// Android: the launcher is back in front, maybe after a game. Android doesn't say when another app
+/// closes, so this is when the sessions of the games it opened are finished: their saves copied,
+/// and sent with cloud saves on. Nothing on a PC, where the launcher sees each game end.
+#[tauri::command]
+async fn android_back(app: AppHandle) -> Res<()> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = tokio::task::spawn_blocking(android::files_access).await;
+        cloud::finish_open_sessions(&app).await;
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = app;
+    Ok(())
+}
+
+/// Android: which way the window turns (Big Picture mode sideways, the phone layout either way).
+#[tauri::command(async)]
+fn android_orientation(landscape: bool) -> Res<()> {
+    #[cfg(target_os = "android")]
+    return android::orientation(landscape);
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = landscape;
+        Ok(())
+    }
+}
+
+/// Android: the phone layout draws under the clock bar and beside the camera hole itself, with
+/// dark or light icons on the bar; Big Picture mode hides the bars and keeps clear of the hole.
+#[tauri::command(async)]
+fn android_edges(phone: bool, light: bool) -> Res<()> {
+    #[cfg(target_os = "android")]
+    return android::edges(phone, light);
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (phone, light);
+        Ok(())
+    }
+}
+
+/// Android: how much room the clock bar, the camera hole and the system's bottom strip take at
+/// each edge of the window: `{top, right, bottom, left}`. All zero on a PC.
+#[tauri::command(async)]
+fn android_insets() -> Res<Value> {
+    #[cfg(target_os = "android")]
+    return android::insets();
+    #[cfg(not(target_os = "android"))]
+    Ok(json!({ "top": 0, "right": 0, "bottom": 0, "left": 0 }))
+}
+
+/// Android: whether this is a phone, a tablet or a handheld with a controller built in, which decides
+/// which Big Picture mode it gets. `{sw, pad}`; nothing on a PC.
+#[tauri::command(async)]
+fn android_device() -> Res<Value> {
+    #[cfg(target_os = "android")]
+    return android::device();
+    #[cfg(not(target_os = "android"))]
+    Ok(Value::Null)
+}
+
+/// Android: a light tick under the finger ("tick" for scrolling past something, "tap", "ok").
+#[tauri::command(async)]
+fn android_haptic(kind: String) -> Res<()> {
+    #[cfg(target_os = "android")]
+    return android::haptic(&kind);
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = kind;
+        Ok(())
+    }
+}
+
+/// Android: whether the launcher may install games' apps yet (with `ask`, Android's page to allow it
+/// opens when not). Always yes on a PC.
+#[tauri::command(async)]
+fn android_install_allowed(ask: Option<bool>) -> Res<bool> {
+    #[cfg(target_os = "android")]
+    return android::install_allowed(ask.unwrap_or(false));
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = ask;
+        Ok(true)
+    }
+}
+
+/// Android: a game's session, timed by the launcher (from opening the game to coming back to the
+/// launcher, since it can't see the game close), counted as a PC counts one. Nothing on a PC.
+#[tauri::command(async)]
+fn android_played(st: State<'_, App>, id: String, secs: u64) -> Res<()> {
+    #[cfg(target_os = "android")]
+    return android::played(&st, &id, secs);
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (st, id, secs);
+        Ok(())
+    }
+}
+
+/// Android, Bring Your Own Recomps: the apps on the phone the player can add to the Library.
+#[tauri::command]
+async fn android_apps() -> Res<Value> {
+    #[cfg(target_os = "android")]
+    return android::apps().await;
+    #[cfg(not(target_os = "android"))]
+    Ok(json!([]))
+}
+
+/// Android, Bring Your Own Recomps: one of the phone's apps into the Library. Gives its id.
+#[tauri::command]
+async fn android_add_app(st: State<'_, App>, pkg: String) -> Res<String> {
+    #[cfg(target_os = "android")]
+    return android::add_app(&st, &pkg).await;
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (st, pkg);
+        Err(Error::Msg("Only on Android.".into()))
+    }
+}
+
+/// Android: the launcher to the background, as the back button does in other apps.
+#[tauri::command(async)]
+fn android_to_back() -> Res<()> {
+    #[cfg(target_os = "android")]
+    return android::to_back();
+    #[cfg(not(target_os = "android"))]
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn uninstall(st: State<'_, App>, id: String, delete_files: bool, keep_saves: Option<bool>) -> Res<Value> {
+    uninstall_game(&st, id, delete_files, keep_saves)
+}
+
+#[cfg_attr(target_os = "android", allow(unreachable_code, unused_variables))]
+fn uninstall_game(st: &App, id: String, delete_files: bool, keep_saves: Option<bool>) -> Res<Value> {
+    // Android uninstalls the game's app, after its own question.
+    #[cfg(target_os = "android")]
+    return android::uninstall(st, &id);
+    // Marked first, so a second call (test control, another window) can't start on the same folder.
+    let Some(_uninstalling) = start_uninstalling(st, &id) else { return Err(Error::Msg(UNINSTALLING.into())) };
     if st.running.lock().unwrap().contains_key(&id) {
         return Err(Error::Msg("Close the game first.".into()));
     }
@@ -1271,22 +1601,11 @@ fn uninstall(st: State<'_, App>, id: String, delete_files: bool, run_uninstaller
     if delete_files && g.exe.as_ref().map(|e| already_open(&if e.is_absolute() { e.clone() } else { g.path.join(e) })).unwrap_or(false) {
         return Err(Error::Msg(format!("{} is still open. Close it, then uninstall it.", g.name)));
     }
-    // A game its own installer put in place: its uninstaller if the player said so, and the
-    // folder is never deleted by the launcher (it may be Program Files or anywhere else).
-    if g.installer || !g.installer_setup.is_empty() {
-        let _ = std::fs::remove_dir_all(installer::staging(&st.dir, &id));
-        let ran = run_uninstaller == Some(true) && g.installer && g.path.is_dir() && installer::run_uninstaller(&g.path);
-        trail::note(format!("Uninstall {id}: an installed game{}", if ran { ", its uninstaller ran" } else { "" }));
-        st.lib.lock().unwrap().forget(&id);
-        st.save();
-        return Ok(json!({"left": 0, "path": g.path, "kept": g.path.is_dir() && !ran, "uninstaller": ran, "installer": true}));
-    }
     // A local build's folder is the developer's: it only leaves the Library. Unless the launcher
     // unpacked the player's AppImage into it: that folder is the launcher's own.
     let delete_files = delete_files && (!g.local || g.unpacked);
     let mut left: Vec<String> = vec![];
     let mut kept = false;
-    let mut uninstaller = false;
     let mut kept_copy: Option<PathBuf> = None;
     let mut copy_stuck = false;
     let mut saves_kept = false;
@@ -1313,7 +1632,7 @@ fn uninstall(st: State<'_, App>, id: String, delete_files: bool, run_uninstaller
         // uninstalling leaves and the Saves tab puts back after a reinstall. Asked for unless the
         // player said not to; if it can't be made, the folder stays.
         if ok && keep_saves != Some(false) {
-            match keep_saves_inside(&st, &g) {
+            match keep_saves_inside(st, &g) {
                 Ok(n) => saves_kept = n > 0,
                 Err(e) => {
                     trail::note(format!("Uninstall {id}: its saves couldn't be copied first ({e}), the folder stays"));
@@ -1342,17 +1661,10 @@ fn uninstall(st: State<'_, App>, id: String, delete_files: bool, run_uninstaller
             copy_stuck = keep_failed && !saves_stuck;
             kept = true;
         }
-        // A game its own installer put somewhere else (Program Files): its own uninstaller, the
-        // way Windows would, so the game itself goes too and not only its installer.
-        if let Some(exe) = g.exe.as_ref().filter(|e| e.is_absolute() && !e.starts_with(&g.path)) {
-            if let Some(cmd) = exe.parent().and_then(own_setup::uninstaller_for) {
-                uninstaller = own_setup::run_uninstaller(&cmd).is_ok();
-            }
-        }
     }
     st.lib.lock().unwrap().forget(&id);
     st.save();
-    Ok(json!({"left": left.len(), "path": g.path, "kept": kept, "uninstaller": uninstaller, "kept_copy": kept_copy, "copy_stuck": copy_stuck, "saves_kept": saves_kept, "saves_stuck": saves_stuck}))
+    Ok(json!({"left": left.len(), "path": g.path, "kept": kept, "kept_copy": kept_copy, "copy_stuck": copy_stuck, "saves_kept": saves_kept, "saves_stuck": saves_stuck}))
 }
 
 /// A copy of the saves a game keeps inside its own folder, for it and each of its games with saves
@@ -1469,6 +1781,7 @@ fn clear_read_only(dir: &Path) {
 // ---------- libraries, moving, backups ----------
 
 const MOVING: &str = "It's busy being moved or updated. Try again once that's done.";
+const UNINSTALLING: &str = "It's being uninstalled right now.";
 
 #[derive(Serialize)]
 struct LibInfo {
@@ -1540,7 +1853,10 @@ async fn move_game(app: AppHandle, st: State<'_, App>, id: String, to: String, u
     if g.local {
         return Err(Error::Msg("A local build stays in its own folder.".into()));
     }
-    if st.moving.lock().unwrap().contains(&id) || st.jobs.lock().unwrap().contains_key(&id) {
+    if let Some(why) = files_busy(&st, &id) {
+        return Err(Error::Msg(why.into()));
+    }
+    if st.jobs.lock().unwrap().contains_key(&id) {
         return Err(Error::Msg(MOVING.into()));
     }
     if library::shared_folder(&g.path, &st.lib.lock().unwrap().settings.all_libraries()) {
@@ -1556,12 +1872,10 @@ async fn move_game(app: AppHandle, st: State<'_, App>, id: String, to: String, u
         if use_there != Some(true) {
             return Err(Error::Msg(format!("SAME_THERE|{}", dest.display())));
         }
-        let old_b = backups_dir(&g);
         let mut out = g.clone();
         out.path = dest;
-        if old_b.is_dir() && !backups_dir(&out).exists() {
-            let _ = manage::move_dir(&old_b, &backups_dir(&out), &|_, _| {});
-        }
+        out.args = launch_options::rebase(&out.args, &g.path, &out.path); // a place inside its folder goes with it
+        move_backups(&st.dir, &g, &out);
         st.lib.lock().unwrap().installed.insert(id.clone(), out.clone());
         st.save();
         trail::note(format!("{id}: uses the copy already at {} (the old folder stays at {})", out.path.display(), g.path.display()));
@@ -1587,16 +1901,27 @@ async fn move_game(app: AppHandle, st: State<'_, App>, id: String, to: String, u
         e => e,
     })?;
     // Its backups go with it (its {data}, caches and all, is inside its folder and went too).
-    let old_b = backups_dir(&g);
     let mut out = g.clone();
     out.path = dest;
-    if old_b.is_dir() {
-        let _ = manage::move_dir(&old_b, &backups_dir(&out), &|_, _| {});
-    }
+    out.args = launch_options::rebase(&out.args, &g.path, &out.path); // a place inside its folder goes with it
+    move_backups(&st.dir, &g, &out);
     st.lib.lock().unwrap().installed.insert(id.clone(), out.clone());
     st.save();
     let _ = app.emit("move", json!({"id": id, "done": 1, "total": 1, "finished": true}));
     Ok(out)
+}
+
+/// A moved game's backups (the copies of its saves inside) go where they belong now: along to its
+/// new library, into the launcher's folder when it leaves the libraries, back when it joins one.
+/// Ones that can't move stay where they were, said in the log.
+fn move_backups(app_dir: &Path, was: &Installed, now: &Installed) {
+    let (from, to) = (backups_dir(app_dir, was), backups_dir(app_dir, now));
+    if from == to || !from.is_dir() {
+        return;
+    }
+    if let Err(e) = manage::move_dir(&from, &to, &|_, _| {}) {
+        trail::note(format!("{}: its backups stayed in {} ({e})", now.id, from.display()));
+    }
 }
 
 /// A folder that already holds this game's files: its program at the same place inside, or, when
@@ -1616,7 +1941,7 @@ fn holds_same_game(g: &Installed, dest: &Path) -> bool {
 #[tauri::command(async)]
 fn backups(st: State<'_, App>, id: String) -> Res<Vec<manage::Backup>> {
     let g = st.lib.lock().unwrap().installed.get(&id).cloned().ok_or_else(|| Error::Msg("It isn't installed.".into()))?;
-    Ok(manage::list_backups(&backups_dir(&g)))
+    Ok(manage::list_backups(&backups_dir(&st.dir, &g)))
 }
 
 #[tauri::command]
@@ -1629,7 +1954,8 @@ async fn backup_now(st: State<'_, App>, id: String) -> Res<Option<manage::Backup
     if spots.is_empty() {
         return Err(Error::Msg(cloud::SAVES_UNKNOWN.into()));
     }
-    tokio::task::spawn_blocking(move || manage::backup(&g.path, &saves::files_inside(&spots, &g), &backups_dir(&g), 5)).await.map_err(|e| Error::Msg(e.to_string()))?
+    let bdir = backups_dir(&st.dir, &g);
+    tokio::task::spawn_blocking(move || manage::backup(&g.path, &saves::files_inside(&spots, &g), &bdir, 5)).await.map_err(|e| Error::Msg(e.to_string()))?
 }
 
 #[tauri::command]
@@ -1641,8 +1967,18 @@ async fn restore_backup(st: State<'_, App>, id: String, name: String) -> Res<usi
     if name.contains('/') || name.contains('\\') || !name.ends_with(".zip") {
         return Err(Error::Msg("That isn't one of its backups.".into()));
     }
-    let file = backups_dir(&g).join(&name);
+    let file = backups_dir(&st.dir, &g).join(&name);
     tokio::task::spawn_blocking(move || manage::restore(&file, &g.path)).await.map_err(|e| Error::Msg(e.to_string()))?
+}
+
+/// What a Text Size of 100% zooms the window to on a computer: a little under the web engine's own
+/// size, so text, buttons and covers sit closer to other desktop apps. Phones and tablets size
+/// themselves, and Big Picture fits its stage to the screen, so neither changes.
+const TEXT_SIZE_BASE: f64 = if cfg!(mobile) { 1.0 } else { 0.93 };
+
+/// The window's zoom for a Text Size choice (1.0 is 100%).
+fn window_zoom(scale: f64) -> f64 {
+    (scale * TEXT_SIZE_BASE * 1000.0).round() / 1000.0
 }
 
 /// Text Size: the launcher's window zoomed (0.9 to 1.5).
@@ -1652,7 +1988,7 @@ fn set_ui_scale(app: AppHandle, scale: f64) -> Res<()> {
         return Err(Error::Msg("That size isn't one of the choices.".into()));
     }
     let w = app.get_webview_window("main").ok_or_else(|| Error::Msg("The launcher's window isn't open.".into()))?;
-    w.set_zoom(scale).map_err(|e| Error::Msg(e.to_string()))
+    w.set_zoom(window_zoom(scale)).map_err(|e| Error::Msg(e.to_string()))
 }
 
 #[tauri::command(async)]
@@ -1833,29 +2169,85 @@ async fn copy_files(st: State<'_, App>, id: String, picked: Option<String>, drop
     .map_err(|e| Error::Msg(e.to_string()))
 }
 
-/// What an installed recomp's own recomplauncher.json (in its folder) covers, for the "Launcher
-/// support" list: each feature it sets up itself. Null when it has none.
+/// Launcher Support for an installed game, the same answer `game_support` gives for every game,
+/// read again from the installed files (see support_for). Null when nothing sets it up.
 #[tauri::command]
 fn support_local(st: State<'_, App>, id: String) -> Option<Value> {
-    let dir = st.lib.lock().unwrap().installed.get(&id).map(|g| g.path.clone())?;
-    let p = profile::release_profile(&dir)?.profile;
-    Some(profile_covers(&p))
+    let g = st.lib.lock().unwrap().installed.get(&id).cloned()?;
+    let cat = cached_catalog(&st);
+    let entry = catalog::app(&cat, &id).cloned().unwrap_or(Value::Null);
+    support_for(Some(&g), &entry)
 }
 
-/// Each Launcher Support feature a recomplauncher.json sets up itself.
-fn profile_covers(p: &profile::Profile) -> Value {
-    let game = p.game.as_ref();
-    // The player's copy asked for through named inputs (no `game` block) is Easy Setup too: a
-    // required input of role game or disc that isn't a shared key. The site counts it the same way
-    // (rs_sdk_easy), so the card agrees with the catalog.
-    let copy_input = p.inputs.iter().any(|i| !i.optional && i.shared.is_empty() && (i.role == "game" || i.role == "disc"));
-    let easy_setup = game.is_some() || copy_input;
+/// Launcher Support for every catalog game, by id: the core's one answer, which the window only
+/// shows (desktop and Big Picture), never works out itself. An installed game is asked about the
+/// release it has; one that isn't, about the one it'd get. Games nothing sets up are left out.
+#[tauri::command(async)]
+fn game_support(st: State<'_, App>) -> HashMap<String, Value> {
+    let cat = cached_catalog(&st);
+    let installed: HashMap<String, Installed> = st.lib.lock().unwrap().installed.values().map(|g| (g.id.clone(), g.clone())).collect();
+    cat.get("apps")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|x| {
+            let id = x.get("id")?.as_str()?;
+            Some((id.to_string(), support_for(installed.get(id), x)?))
+        }).collect())
+        .unwrap_or_default()
+}
+
+/// One game's Launcher Support, from the profile Install and Play use (profile::find). An
+/// installed release's own file the launcher can't read sets nothing up (Play and Easy Setup skip
+/// it): `{"problem": …}` says why, for the box to show instead.
+fn support_for(g: Option<&Installed>, entry: &Value) -> Option<Value> {
+    let p = match g {
+        Some(g) => profile::find_for(g, entry),
+        None => profile::find(Path::new(""), "", entry),
+    };
+    if let Some(g) = g {
+        if p.as_ref().map(|p| p.origin) != Some(profile::Origin::Folder) && profile::release_profile(&g.path).is_none() {
+            if let Some(problem) = profile::release_file_problem(&g.path) {
+                return Some(json!({ "problem": problem }));
+            }
+        }
+    }
+    p.map(|p| support_answer(&p))
+}
+
+/// What a game's profile sets up, and whose each part is. `from`: "folder" or "release" (the
+/// project's own file, in the installed folder or the catalog's copy of the release's), "ours"
+/// (our profile, turned on for this game by hand), "store" (an older profile of ours the catalog
+/// still sends). `easy`: Install sets the player's copy up (the one rule, Profile::easy_setup).
+/// `tag`: shown as an Easy Setup game, which needs the project's own file or our profile turned
+/// on by hand, never an older one of ours. Each feature: "p" the project's file, "l" ours (our
+/// profile, or a part ours fills in that the project's file leaves out), "" nobody.
+fn support_answer(p: &profile::Profile) -> Value {
+    use profile::Origin;
+    let from = match p.origin {
+        Origin::Folder => "folder",
+        Origin::Release => "release",
+        Origin::Ours => "ours",
+        Origin::Store | Origin::Boot => "store",
+        Origin::None => "",
+    };
+    // Ours only fills top-level parts the project's file leaves out (profile::with_ours).
+    let who = |part: &str, has: bool| match (has, p.origin.project() && !p.ours_parts.iter().any(|k| k == part)) {
+        (false, _) => "",
+        (true, true) => "p",
+        (true, false) => "l",
+    };
+    // The copy's rules: lifted into the main input by profile::find.
+    let game = p.main_copy();
+    let easy = p.easy_setup();
     json!({
-        "easy_setup": easy_setup,
-        "settings": !p.settings.is_empty(),
-        "prepare": p.prepare.is_some(),
-        "verified": game.map(|g| !g.dumps.is_empty() || !g.check.ids.is_empty()).unwrap_or(false),
-        "saves": !p.saves.is_empty(),
+        "from": from,
+        "easy": easy,
+        "tag": easy && (p.origin.project() || p.origin == Origin::Ours),
+        "ours": p.ours_parts,
+        "easy_setup": who("start", easy),
+        "settings": who("settings", !p.settings.is_empty()),
+        "prepare": who("prepare", p.prepare.is_some()),
+        "verified": who("game", game.map(|g| !g.dumps.is_empty() || !g.check.ids.is_empty()).unwrap_or(false)),
+        "saves": who("saves", !p.saves.is_empty()),
     })
 }
 
@@ -2040,8 +2432,8 @@ fn copies_for(cat: &Value, found: &[roms::RomFile], dirs: &HashMap<String, PathB
         r
     };
     for a in cat.get("apps").and_then(Value::as_array).into_iter().flatten() {
-        let (Some(id), repo) = (a.get("id").and_then(Value::as_str), a.get("repo").and_then(Value::as_str).unwrap_or("")) else { continue };
-        let Some(need) = profile::find(dirs.get(id).unwrap_or(&none), repo, a).and_then(|p| p.main_copy()) else { continue };
+        let Some(id) = a.get("id").and_then(Value::as_str) else { continue };
+        let Some(need) = profile::find(dirs.get(id).unwrap_or(&none), "", a).and_then(|p| p.main_copy()) else { continue };
         // A check that can't tell games apart (default.xex, which every game of its console has,
         // or just "a disc image"): matched by name only, unless the catalog lists its disc IDs.
         let want: Vec<String> = need.check.ids.iter().map(|i| roms::id_key(i)).filter(|i| i.len() >= 3).chain(roms::copy_ids(a)).collect();
@@ -2110,7 +2502,7 @@ pub(crate) fn merge_mine(st: &App, cat: &Value) -> Vec<(String, String, String)>
         // Not while either one is installing, updating, running, moving, being set up or getting
         // mods, nor while the chosen saves folder can't be reached (its backups would stay behind):
         // it's tried again the next time the list comes in.
-        let busy = [&old, &new].iter().any(|i| st.jobs.lock().unwrap().contains_key(*i) || st.running.lock().unwrap().contains_key(*i) || st.moving.lock().unwrap().contains(*i) || setup_busy(i) || mods_busy(i))
+        let busy = [&old, &new].iter().any(|i| st.jobs.lock().unwrap().contains_key(*i) || st.running.lock().unwrap().contains_key(*i) || files_busy(&st, i).is_some() || setup_busy(i) || mods_busy(i))
             || saves::chosen_root().is_some_and(|p| !p.is_dir());
         let had = {
             let mut l = st.lib.lock().unwrap();
@@ -2221,19 +2613,28 @@ pub(crate) fn note_new_apps(app: &AppHandle, st: &App, cat: &Value) {
     if ids.is_empty() {
         return;
     }
-    let (first_time, new_ids, notify, found, news) = {
+    let (first_time, new_ids, notify, found, news, out_now) = {
         let mut l = st.lib.lock().unwrap();
         let first = l.seen_apps.is_empty();
         let new_ids: Vec<String> = ids.iter().filter(|i| !l.seen_apps.contains(i)).cloned().collect();
         l.seen_apps = ids.clone();
         let news = followed_news(cat, &mut l, &new_ids, first);
-        (first, new_ids, l.settings.notify, l.roms.clone(), news)
+        let saved: Vec<String> = l.settings.ui.get("saved").and_then(Value::as_object).map(|o| o.keys().cloned().collect()).unwrap_or_default();
+        let out_now = saved_out_now(cat, &saved, &l.seen_soon);
+        l.seen_soon = soon_ids(cat);
+        (first, new_ids, l.settings.notify, l.roms.clone(), news, out_now)
     };
     st.save();
     if notify {
         for (title, body, id) in &news {
             ingame::notify(app, title, body);
             let _ = app.emit("followed", id);
+        }
+        // Saved while it was Coming Soon (its Save button): now it can be installed.
+        for id in &out_now {
+            if let Some(a) = catalog::app(cat, id) {
+                ingame::notify(app, &format!("{} is out", str_of(a, "name")), "A game you saved can be installed now. It's in your Library.");
+            }
         }
     }
     if first_time || new_ids.is_empty() || !notify {
@@ -2246,6 +2647,21 @@ pub(crate) fn note_new_apps(app: &AppHandle, st: &App, cat: &Value) {
             let _ = app.emit("new-recomp", id);
         }
     }
+}
+
+/// The catalog's Coming Soon recomps (not the player's own, added by link).
+fn soon_ids(cat: &Value) -> Vec<String> {
+    let apps = cat.get("apps").and_then(Value::as_array).into_iter().flatten();
+    let soon = apps.filter(|a| a.get("soon").and_then(Value::as_bool).unwrap_or(false) && !a.get("custom").and_then(Value::as_bool).unwrap_or(false));
+    soon.filter_map(|a| a.get("id")?.as_str().map(str::to_string)).collect()
+}
+
+/// Saved games that were Coming Soon in the last catalog and are out in this one: each is told about
+/// once, as the next catalog no longer has it as Coming Soon. One that left the catalog isn't out.
+fn saved_out_now(cat: &Value, saved: &[String], was_soon: &[String]) -> Vec<String> {
+    let soon_now = soon_ids(cat);
+    let listed = |id: &str| catalog::app(cat, id).is_some();
+    saved.iter().filter(|id| was_soon.contains(id) && !soon_now.contains(id) && listed(id)).cloned().collect()
 }
 
 /// Developers the player follows (Settings: ui.follow): a new recomp of theirs, or a new version of
@@ -2295,15 +2711,52 @@ async fn desktop_shortcut(st: State<'_, App>, id: String, menu: Option<bool>) ->
     Ok(shortcuts::desktop_shortcut(&id, &name, icon.as_deref(), direct.as_ref().map(|(e, a)| (e.as_path(), a.as_slice())), menu.unwrap_or(false))?.to_string_lossy().into())
 }
 
+/// The program Play starts for a game whose developer doesn't say what starts it: the one the
+/// launcher picked (or the player did), relative to the game's folder or, for a game an earlier
+/// launcher's installer support put somewhere else, absolute. RecompLauncher plays recomps that come
+/// as portable files: a download that's only an installer or setup program is never run unless the
+/// player picked it themselves.
+pub(crate) fn own_program(g: &Installed) -> Res<PathBuf> {
+    // A setup the launcher left as the program (an earlier one, on the release's own installer) is
+    // refused; the player's own pick is theirs, whatever it's called.
+    let players_pick = g.exe_rules == u8::MAX;
+    let setup_picked = !players_pick && g.exe.as_ref().is_some_and(|e| !e.is_absolute() && install::looks_like_setup(e));
+    let only_an_installer = g.exe.is_none() && install::find_installer(&g.path).is_some();
+    if setup_picked || only_an_installer {
+        return Err(Error::Msg("This release is an installer. Run its setup from Open Its Folder, then choose the game's program with Set Game Executable.".into()));
+    }
+    g.exe.clone().ok_or_else(|| Error::Msg("PICK_EXE|The launcher couldn't tell which program starts the game.".into()))
+}
+
 /// What a shortcut straight to the game runs: its program and arguments, as the launcher would start
-/// it. None when only the launcher can start it for now: a setup still to run, its copy still to
-/// pick or put in place, or settings it takes from the environment.
+/// it. None when only the launcher can start it for now: its copy still to pick or put in place,
+/// or settings it takes from the environment, or a download that's only an installer.
 fn direct_start(st: &App, id: &str, g: &Installed) -> Option<(PathBuf, Vec<String>)> {
     let prof = profile_of(st, id, g);
-    if !prof.as_ref().map(|p| p.start.is_some() && !p.from_boot).unwrap_or(false) && own_setup::pending(st, id, g).is_some() {
+    let dev_start = prof.as_ref().map(|p| p.start.is_some() && !p.from_boot).unwrap_or(false);
+    // Set Up by You, or a program the player picked: Play starts the player's program (own_plan)
+    // and nothing of the profile, so the shortcut does too.
+    let picked = player_program(st, id, g);
+    let own_road = picked.is_some() || player_sets_up(st, id);
+    let own_start = own_road || !dev_start;
+    if own_start {
+        repick::look_again(st, id, g);
+    }
+    let fresh = st.lib.lock().unwrap().installed.get(id).cloned();
+    let g = fresh.as_ref().unwrap_or(g);
+    if own_start && own_program(g).is_err() {
         return None;
     }
     let (exe, mut args) = match &prof {
+        _ if own_road => {
+            // A copy chosen in Easy Setup before it was skipped still goes in a variable at Play
+            // (files.how "env"): only the launcher can pass it.
+            let by_env = prof.as_ref().is_some_and(|p| p.start.as_ref().is_some_and(|s| s.env.values().any(|v| v.contains("{game}"))) && p.main_input().is_some_and(|m| inputs::picked(g, &m.id).is_some()));
+            if by_env {
+                return None;
+            }
+            own_plan(g, picked.as_deref()).ok()??
+        }
         Some(p) if p.start.is_some() => {
             if p.start.as_ref().map(|s| !s.env.is_empty()).unwrap_or(false) {
                 return None;
@@ -2321,7 +2774,12 @@ fn direct_start(st: &App, id: &str, g: &Installed) -> Option<(PathBuf, Vec<Strin
     if !exe.is_file() {
         return None;
     }
-    args.extend(join_paths(split_args(&g.args)));
+    // A shortcut can only carry arguments: variables in the launch options need the launcher.
+    let player = launch_options::parse(&g.args).ok()?;
+    if !player.env.is_empty() {
+        return None;
+    }
+    args.extend(player.args);
     Some((exe, args))
 }
 
@@ -2918,18 +3376,50 @@ impl Drop for Starting {
 static RUNS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 static RUN_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-pub(crate) fn start_game(app: &AppHandle, id: &str) -> Res<()> {
-    start_game_with_steam(app, id, None)
+/// Where a Play from a shortcut came from: Steam's launch context, handed over on Linux, and the
+/// copy Steam started on Windows, which starts the program itself (see play_host).
+#[derive(Default)]
+struct PlayFrom {
+    steam: Option<sysenv::SteamLaunch>,
+    host: Option<play_host::Host>,
 }
 
-fn start_game_with_steam(app: &AppHandle, id: &str, _steam: Option<&sysenv::SteamLaunch>) -> Res<()> {
-    start_game_with_monitor_context(app, id, _steam, None)
+impl PlayFrom {
+    fn handoff(args: &[String]) -> PlayFrom {
+        PlayFrom { steam: sysenv::steam_launch_from_args(args), host: play_host::Host::from_args(args) }
+    }
+}
+
+pub(crate) fn start_game(app: &AppHandle, id: &str) -> Res<()> {
+    start_game_from(app, id, &PlayFrom::default())
+}
+
+fn start_game_from(app: &AppHandle, id: &str, from: &PlayFrom) -> Res<()> {
+    start_game_with_monitor_context(app, id, from, None)
+}
+
+/// The game's program started: by the copy a Steam shortcut started when it waits to (so Steam's
+/// overlay and Steam Input reach the game), else here.
+fn spawn_game(cmd: &mut tokio::process::Command, host: Option<&play_host::Host>, output: Option<&Path>, id: &str) -> std::io::Result<play_host::Game> {
+    #[cfg(windows)]
+    if let Some(h) = host {
+        match play_host::start_through(h, cmd.as_std(), output) {
+            Ok(g) => {
+                trail::note(format!("Play {id}: started by the copy Steam started, for Steam's overlay and Steam Input"));
+                return Ok(g);
+            }
+            Err(Some(e)) => return Err(e),
+            Err(None) => trail::note(format!("Play {id}: the copy Steam started can't be reached, so it starts here")),
+        }
+    }
+    let _ = (host, output, id);
+    cmd.spawn().map(play_host::Game::Own)
 }
 
 fn start_game_with_monitor_context(
     app: &AppHandle,
     id: &str,
-    _steam: Option<&sysenv::SteamLaunch>,
+    from: &PlayFrom,
     target_monitor: Option<display::MonitorInfo>,
 ) -> Res<()> {
     let st = app.state::<App>();
@@ -2938,8 +3428,8 @@ fn start_game_with_monitor_context(
     let full_id = id.to_string();
     let id: &str = pick.as_ref().map(|p| p.recomp.as_str()).unwrap_or(id);
     read_screen(app);
-    if st.moving.lock().unwrap().contains(id) {
-        return Err(Error::Msg(MOVING.into()));
+    if let Some(why) = files_busy(&st, id) {
+        return Err(Error::Msg(why.into()));
     }
     let _starting = {
         let mut s = STARTING.lock().unwrap();
@@ -3002,25 +3492,14 @@ fn start_game_with_monitor_context(
             });
         }
     }
-    // Its own installer or first-time setup, the first time: that opens instead of the game.
-    // (A developer's own profile sets the game up itself; one made from the catalog's boot profile
-    // still runs the release's setup first.)
+    // The program the launcher picks, looked at again when its rules or the catalog's profile
+    // changed. (A developer's own profile says what starts the game.)
     if picked.is_none() && !prof.as_ref().map(|p| p.start.is_some() && !p.from_boot).unwrap_or(false) {
-        // Only its installer so far: Set Up runs it first.
-        if !g.installer_setup.is_empty() && g.exe.is_none() {
-            return Err(Error::Msg("Its installer hasn't run yet. Press Set Up on its page.".into()));
-        }
-        if let Some(setup) = own_setup::pending_for_play(&st, id, &g) {
-            // A setup that takes the player's copy (an ISO dropped on install.bat): asked for first.
-            let copy = match prof.as_ref().filter(|p| p.main_input().is_some_and(|i| i.for_setup)) {
-                Some(p) => copy_for_setup(&g, p)?,
-                None => None,
-            };
-            return own_setup::run(app, id, &g, &setup, copy.as_deref());
-        }
+        repick::look_again(&st, id, &g);
     }
     let g = st.lib.lock().unwrap().installed.get(id).cloned().unwrap_or(g);
-    if skipped && g.exe.is_none() {
+    // A download that's only an installer is said as that further down (own_program), skipped or not.
+    if skipped && g.exe.is_none() && install::find_installer(&g.path).is_none() {
         return Err(Error::Msg("Easy Setup is skipped for this game, and it doesn't have a program to start yet. Pick it with Set Game Executable in its Manage menu.".into()));
     }
     // Settings on Match My Screen: the monitor's size now, when the monitor changed since it was
@@ -3116,7 +3595,7 @@ fn start_game_with_monitor_context(
             (exe, rel)
         }
         None => {
-            let exe_rel = g.exe.clone().ok_or_else(|| Error::Msg("PICK_EXE|The launcher couldn't tell which program starts the game.".into()))?;
+            let exe_rel = own_program(&g)?;
             (g.path.join(&exe_rel), exe_rel)
         }
     };
@@ -3138,9 +3617,10 @@ fn start_game_with_monitor_context(
         let wine = !cfg!(windows) && exe.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe"));
         games::add_args(&mut args, &pk.game, paths, wine);
     }
-    if !clean {
-        args.extend(join_paths(split_args(&g.args)));
-    }
+    // The player's launch options: their arguments go last, their variables are set after everyone
+    // else's below, so what they typed wins.
+    let player = if clean { launch_options::Options::default() } else { launch_options::parse(&g.args).map_err(|_| Error::Msg(launch_options::UNREADABLE.into()))? };
+    args.extend(player.args.iter().cloned());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -3280,16 +3760,18 @@ fn start_game_with_monitor_context(
     // Remote Play can stream its window.
     #[cfg(target_os = "linux")]
     if !matches!(ext.as_str(), "exe" | "cmd" | "bat") {
-        sysenv::steam_overlay_for_game(&mut cmd, _steam);
+        sysenv::steam_overlay_for_game(&mut cmd, from.steam.as_ref());
     }
     cmd.args(&args).current_dir(&cwd).kill_on_drop(false);
     // What the game prints, kept for this start: a game that closes right away usually says why
     // there, and the crash report takes it along.
     // Not for a game that asks its questions in its text window: what it prints has to stay there.
     let console = boot::of(&st.dir, id).map(|b| b.console).unwrap_or(false);
+    let mut output_to = None;
     if let Some(f) = game_output_file(&st.dir, id).filter(|_| !console) {
         if let Ok(f2) = f.try_clone() {
             cmd.stdout(std::process::Stdio::from(f)).stderr(std::process::Stdio::from(f2));
+            output_to = Some(game_output_path(&st.dir, id));
         }
     }
     // So a game can tell it was started from here, and from where: it can open full screen with
@@ -3327,9 +3809,16 @@ fn start_game_with_monitor_context(
             cmd.env(k, v);
         }
     }
-    // An unpacked AppImage's AppRun: what its runtime would have set (APPDIR, ARGV0).
+    // A program in an unpacked AppImage: what its runtime would have set (APPDIR, OWD, ...).
     #[cfg(target_os = "linux")]
-    appimage_env(&mut cmd, &exe);
+    appimage_env(&mut cmd, &exe, &g.path);
+    if !player.env.is_empty() {
+        let names: Vec<&str> = player.env.iter().map(|(k, _)| k.as_str()).collect();
+        trail::note(format!("Play {id}: variables from its launch options: {}", names.join(", ")));
+    }
+    for (k, v) in &player.env {
+        cmd.env(k, v);
+    }
     // Recomp Achievements (test accounts): the game's channel, named in RL_SESSION.
     let mut ach_id = full_id.clone();
     let ach_session = {
@@ -3367,16 +3856,13 @@ fn start_game_with_monitor_context(
     }
     note_run(&st, id, &g, &exe, &args, &cwd, prof.as_ref(), look_run.is_some());
     trail::note(format!("Play {id}: {}{}", exe.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), if look_run.is_some() { " with a Look" } else { "" }));
-    let spawned = cmd.spawn();
+    let spawned = spawn_game(&mut cmd, from.host.as_ref(), output_to.as_deref(), id);
     // A program that has to run as administrator (Windows says so, error 740): Windows asks the
-    // player, then it starts. A setup goes through the setup steps, which find the game after.
+    // player, then it starts.
     #[cfg(windows)]
     if let Err(e) = &spawned {
         if e.raw_os_error() == Some(740) {
             trail::note(format!("Play {id}: needs administrator, asking Windows"));
-            if install::looks_like_setup(&exe_rel) {
-                return own_setup::run(app, id, &g, &exe, None);
-            }
             let line = args.iter().map(|a| if a.contains(' ') || a.is_empty() { format!("\"{a}\"") } else { a.clone() }).collect::<Vec<_>>().join(" ");
             return win::run_as_admin(&exe, &line, &cwd).map(|_| ()).map_err(|e| Error::Msg(format!("{shown} has to run as administrator, and Windows didn't start it: {e}")));
         }
@@ -3437,7 +3923,7 @@ fn start_game_with_monitor_context(
     let run = RUN_NEXT.fetch_add(1, Ordering::Relaxed);
     RUNS.lock().unwrap().get_or_insert_with(HashMap::new).insert(id.clone(), run);
     st.running.lock().unwrap().insert(id.clone(), tx);
-    pads::PLAYING.store(true, Ordering::Relaxed);
+    pads::game_started();
     if let Some(pid) = child.id() {
         st.pids.lock().unwrap().insert(id.clone(), pid);
     }
@@ -3526,8 +4012,8 @@ fn start_game_with_monitor_context(
         let start = Instant::now();
         let mut stopped = false;
         let code = tokio::select! {
-            r = child.wait() => r.ok().and_then(|s| s.code()),
-            _ = rx => { stopped = true; let _ = child.kill().await; None }
+            c = child.wait() => c,
+            _ = rx => { stopped = true; child.kill().await; None }
         };
         // Some games start through a small program that opens the game and closes (a launcher, an
         // updater): it's still being played while a program from its folder runs. Play time, and
@@ -3658,7 +4144,7 @@ fn start_game_with_monitor_context(
 // ---------- setting a recomp up ----------
 
 /// Launch options as typed: words, with "quoted words" kept together.
-fn split_args(s: &str) -> Vec<String> {
+pub(crate) fn split_args(s: &str) -> Vec<String> {
     let mut out = vec![];
     let mut cur = String::new();
     let (mut quoted, mut any) = (false, false);
@@ -3689,7 +4175,7 @@ fn split_args(s: &str) -> Vec<String> {
 /// A path with spaces typed without quotes (`D:\Games\CTR Nitro-Fueled\boot.bin`) comes out of
 /// split_args in pieces: put them back together when together they're a file or folder that's there
 /// and the first piece alone isn't.
-fn join_paths(args: Vec<String>) -> Vec<String> {
+pub(crate) fn join_paths(args: Vec<String>) -> Vec<String> {
     let looks_path = |s: &str| {
         let p = s.rsplit_once('=').map(|(_, v)| v).filter(|_| s.starts_with('-')).unwrap_or(s);
         let b = p.as_bytes();
@@ -3739,8 +4225,13 @@ static SETUP_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 static INPUT_WORKERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static SETUP_STATUS: Mutex<Option<HashMap<String, SetupEv>>> = Mutex::new(None);
 
-fn setup_busy(id: &str) -> bool {
-    SETUP_RUN.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(id)) || INPUT_WORKERS.lock().unwrap().iter().any(|x| x == id)
+/// A setup is going for `id`. For a recomp's id that counts a run kept under one of its games'
+/// ids too: every game of a recomp is set up in the same install, so two at once would each write
+/// the record back and the last one would drop the other's picks.
+pub(crate) fn setup_busy(id: &str) -> bool {
+    let busy = |run: &str| run == id || games::split(run).is_some_and(|(recomp, _)| recomp == id);
+    let running = SETUP_RUN.lock().unwrap().as_ref().is_some_and(|m| m.keys().any(|k| busy(k)));
+    running || INPUT_WORKERS.lock().unwrap().iter().any(|x| busy(x))
 }
 
 fn setup_stopped(id: &str, run: u64) -> bool {
@@ -3853,7 +4344,7 @@ fn setup_run(app: AppHandle, st: &App, id: String, copy: Option<String>) -> Res<
     }
     inputs::resolve(&run_p, &g, &st.dir).map_err(Error::Msg)?;
     if let Some(pr) = &p.prepare {
-        required_ticked(&st.dir, pr, &g.prepare_opts)?;
+        required_ticked(&st.dir, pr, &g)?;
         settle_prepare_opts(st, &rid, pr);
     }
     INPUT_WORKERS.lock().unwrap().push(id.clone());
@@ -3868,7 +4359,7 @@ fn setup_run(app: AppHandle, st: &App, id: String, copy: Option<String>) -> Res<
             setup_track(&ev);
             let _ = app.emit("setup", ev);
         };
-        let job = SetupJob { app: &app, rid: &rid, sub: sub.as_deref(), p: &run_p, from_kept, dir: &dir };
+        let job = SetupJob { app: &app, id: &id, rid: &rid, sub: sub.as_deref(), p: &run_p, from_kept, dir: &dir };
         let result = setup_work(&job, &mut g, &emit, &stopped);
         if !stopped() {
             match result {
@@ -3894,6 +4385,8 @@ fn setup_run(app: AppHandle, st: &App, id: String, copy: Option<String>) -> Res<
 /// What one setup run works on.
 struct SetupJob<'a> {
     app: &'a AppHandle,
+    /// The game as the window knows it (its setup log is kept under this).
+    id: &'a str,
     /// The install whose record it changes.
     rid: &'a str,
     /// One game of several: the one being set up.
@@ -3926,12 +4419,18 @@ fn setup_work(job: &SetupJob, g: &mut Installed, emit: &dyn Fn(SetupEv), stopped
     if stopped() {
         return Err("Stopped.".into());
     }
+    // Right before the build is written over (a disc unpacked, the setup step started), and not
+    // before: the game is marked as cut short (saved first) until all of it has worked, so a
+    // Stop, the launcher closing or the PC going off partway leaves a game that builds again
+    // instead of one that plays half a build. A setup that fails before then (no room, its
+    // program missing) leaves the last build playable.
+    let writing = || mark_cut(&st, job, true);
     let checked = if said.is_empty() { "Files selected.".to_string() } else { said.clone() };
     emit(SetupEv { step: "verify".into(), pct: 1.0, text: checked, verified: verified.clone(), ..Default::default() });
     // 2. A disc for a recomp that reads the disc's files: unpacked where it reads them.
     for i in p.inputs.iter().filter(|i| i.picked() && !i.extract.is_empty()) {
         let Some(image) = inputs::picked(g, &i.id).filter(|x| x.is_file()) else { continue };
-        let dest = unpack_disc(i, &image, &g.path, emit, stopped)?;
+        let dest = unpack_disc(i, &image, &g.path, emit, stopped, &writing)?;
         g.setup_inputs.insert(i.id.clone(), dest);
         g.unpacked_from.insert(i.id.clone(), image);
     }
@@ -3950,12 +4449,16 @@ fn setup_work(job: &SetupJob, g: &mut Installed, emit: &dyn Fn(SetupEv), stopped
     if let Some(pr) = &p.prepare {
         emit(SetupEv { step: "extras".into(), text: pr.label.clone(), ..Default::default() });
         let pr = pr.with_inputs(&inputs::available(p, g, job.dir), pr.through_proton(&g.path));
-        let extra = prepare_extra(job.dir, &pr, &g.prepare_opts);
+        let extra = prepare_extra(job.dir, &pr, g);
         let handed = p.handed(copy.as_deref());
         let report = |pct, t| emit(SetupEv { step: "extras".into(), pct, text: t, ..Default::default() });
-        let done = run_prepare(&pr, &g.path, handed.as_deref(), &extra, &report, stopped);
+        let out = setup_output_file(job.dir, job.id);
+        let done = run_prepare(&pr, &g.path, handed.as_deref(), &extra, &report, stopped, &writing, out.as_ref());
         // Built from what it kept and that didn't work: the player's copy builds it.
-        done.map_err(|e| if job.from_kept { kept_failed(&e) } else { e })?;
+        // A file the step said is wrong is asked for again; anything else built from what it kept
+        // asks for the copy.
+        let done = done.map_err(|e| named_wrong(e, p));
+        done.map_err(|e| if job.from_kept && !e.starts_with(WRONG_INPUT) { kept_failed(&e) } else { e })?;
     }
     if stopped() {
         return Err("Stopped.".into());
@@ -3970,8 +4473,15 @@ fn setup_work(job: &SetupJob, g: &mut Installed, emit: &dyn Fn(SetupEv), stopped
     x.unpacked_from = g.unpacked_from.clone();
     let tag = x.tag.clone();
     match job.sub {
-        Some(s) => x.games.entry(s.to_string()).or_default().set_up = tag,
-        None => x.set_up = tag,
+        Some(s) => {
+            let own = x.games.entry(s.to_string()).or_default();
+            own.set_up = tag;
+            own.build_cut = false;
+        }
+        None => {
+            x.set_up = tag;
+            x.build_cut = false;
+        }
     }
     x.mode = library::SetupMode::Easy;
     drop(l);
@@ -3983,6 +4493,17 @@ fn setup_work(job: &SetupJob, g: &mut Installed, emit: &dyn Fn(SetupEv), stopped
         (true, false) => "Your files are set up.".to_string(),
     };
     Ok((verified, text))
+}
+
+/// Marks the game's build as cut short (or not), saved straight away.
+fn mark_cut(st: &App, job: &SetupJob, cut: bool) {
+    if let Some(x) = st.lib.lock().unwrap().installed.get_mut(job.rid) {
+        match job.sub {
+            Some(s) => x.games.entry(s.to_string()).or_default().build_cut = cut,
+            None => x.build_cut = cut,
+        }
+    }
+    st.save();
 }
 
 /// Where one file is among several read whole: its label ("Disc 2", empty when it's the only
@@ -4104,8 +4625,9 @@ fn remember_check(st: &App, rid: &str, input: &str, path: &Path, crc32: &str) {
 }
 
 /// A disc image unpacked for a recomp that reads the disc's files (`extract`): into its `into`
-/// folder (or game-files), checked for the file it must have. Gives back that folder.
-fn unpack_disc(i: &inputs::Input, image: &Path, install: &Path, emit: &dyn Fn(SetupEv), stopped: &dyn Fn() -> bool) -> Result<PathBuf, String> {
+/// folder (or game-files), checked for the file it must have. Gives back that folder. `writing`
+/// is called once its checks pass, right before it writes.
+fn unpack_disc(i: &inputs::Input, image: &Path, install: &Path, emit: &dyn Fn(SetupEv), stopped: &dyn Fn() -> bool, writing: &dyn Fn()) -> Result<PathBuf, String> {
     let into = i.into.trim().trim_matches(['/', '\\']).to_string();
     let dest = if into == "." {
         install.to_path_buf()
@@ -4123,6 +4645,7 @@ fn unpack_disc(i: &inputs::Input, image: &Path, install: &Path, emit: &dyn Fn(Se
         }
     }
     let progress = |d: u64, t: u64| emit(SetupEv { step: "extras".into(), pct: d as f32 / t.max(1) as f32, done: d, total: t, text: say.into(), ..Default::default() });
+    writing();
     if let Err(e) = extract::unpack(image, &i.extract, &dest, &progress, stopped) {
         return Err(if stopped() { "Stopped.".into() } else { format!("Couldn't unpack the disc: {e}") });
     }
@@ -4161,6 +4684,20 @@ fn setup_cancel(id: String) {
     // holds its lock until it has actually stopped.
 }
 
+/// The launcher is closing: every setup stops, its setup step and what that started with it.
+/// Left running, a builder goes on writing the game's files with no launcher to see it end, and
+/// can still be at it when the next build of the same game starts. Waits a moment (a step is
+/// checked on every 60 ms) for them to be gone.
+fn stop_setups() {
+    if let Some(m) = SETUP_RUN.lock().unwrap().as_mut() {
+        m.clear();
+    }
+    let until = Instant::now() + std::time::Duration::from_secs(3);
+    while !INPUT_WORKERS.lock().unwrap().is_empty() && Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+}
+
 #[tauri::command]
 fn setup_status() -> HashMap<String, SetupEv> {
     SETUP_STATUS.lock().unwrap().as_ref().cloned().unwrap_or_default()
@@ -4171,6 +4708,11 @@ fn setup_status() -> HashMap<String, SetupEv> {
 /// writes them). A window that closes without one, a webview that's gone, or the launcher closing
 /// leaves the game set up as it was. None: the file was cleared in the window.
 static PENDING: Mutex<Option<HashMap<String, BTreeMap<String, Option<PathBuf>>>>> = Mutex::new(None);
+
+/// The copy in an open Easy Setup window's box (picked, dropped or found), before Set Up checks and
+/// keeps it: only to tell which files its format asks for (a format's `requires`), never kept or
+/// passed. Cleared with the window's picks.
+static WINDOW_COPY: Mutex<Option<HashMap<String, PathBuf>>> = Mutex::new(None);
 
 /// The game's record with the files its open Easy Setup window picked on top.
 fn with_pending(rid: &str, mut g: Installed) -> Installed {
@@ -4191,8 +4733,34 @@ fn pend(rid: &str, input: &str, path: Option<PathBuf>) {
 }
 
 fn clear_pending(rid: &str) {
+    if let Some(m) = WINDOW_COPY.lock().unwrap().as_mut() {
+        m.remove(rid);
+    }
     if let Some(m) = PENDING.lock().unwrap().as_mut() {
         m.remove(rid);
+    }
+}
+
+/// `g` with the copy in the open window's box as its main file, for telling which inputs its format
+/// asks for. The box's copy is the one Set Up uses, so it stands over one picked before.
+fn with_window_copy(rid: &str, p: &profile::Profile, mut g: Installed) -> Installed {
+    let copy = WINDOW_COPY.lock().unwrap().as_ref().and_then(|m| m.get(rid).cloned());
+    if let (Some(main), Some(copy)) = (p.main_input(), copy) {
+        g.setup_inputs.insert(main.id.clone(), copy);
+    }
+    g
+}
+
+/// The copy in Easy Setup's box changed: the files its format asks for follow it. Empty: none.
+#[tauri::command(async)]
+fn setup_window_copy(st: State<'_, App>, id: String, path: String) {
+    let rid = setup_record_id(&st, &id);
+    let mut all = WINDOW_COPY.lock().unwrap();
+    let copies = all.get_or_insert_with(HashMap::new);
+    if path.is_empty() {
+        copies.remove(&rid);
+    } else {
+        copies.insert(rid, PathBuf::from(path));
     }
 }
 
@@ -4223,32 +4791,85 @@ fn human_size(b: u64) -> String {
     }
 }
 
-/// An AppImage unpacked at install starts from its AppRun, which may look for its files through
-/// APPDIR (the AppImage's runtime sets it when the AppImage starts itself): set it here.
+/// A program in an AppImage unpacked at install gets what the AppImage's runtime would have set
+/// (see `appimage_vars`).
 #[cfg(target_os = "linux")]
-fn appimage_env(cmd: &mut tokio::process::Command, exe: &Path) {
-    if exe.file_name().map(|n| n == "AppRun").unwrap_or(false) {
-        if let Some(dir) = exe.parent() {
-            cmd.env("APPDIR", dir).env("ARGV0", exe);
-        }
+fn appimage_env(cmd: &mut tokio::process::Command, exe: &Path, install: &Path) {
+    for (k, v) in appimage_vars(exe, install, sysenv::for_games("LD_LIBRARY_PATH")) {
+        cmd.env(k, v);
     }
+}
+
+/// The unpacked AppImage a program is in: the nearest folder above it, inside the game's folder,
+/// that has an AppRun.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn appimage_root(exe: &Path, install: &Path) -> Option<PathBuf> {
+    let mut folders = exe.ancestors().skip(1).take_while(|d| d.starts_with(install));
+    folders.find(|d| d.join("AppRun").is_file()).map(Path::to_path_buf)
+}
+
+/// What the AppImage runtime sets for the program it starts, for a program in an unpacked
+/// AppImage: APPDIR (the AppImage's folder, where programs look for their own files), OWD (the
+/// folder it starts in) and, for its AppRun, ARGV0. A program named by itself instead of its
+/// AppRun also gets the AppImage's libraries (`appimage_libs`). Nothing for a program in a plain
+/// folder. APPIMAGE is never set: there's no AppImage file anymore.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn appimage_vars(exe: &Path, install: &Path, pc_libs: Option<std::ffi::OsString>) -> Vec<(&'static str, std::ffi::OsString)> {
+    let apprun = exe.file_name().is_some_and(|n| n == "AppRun");
+    let root = if apprun { exe.parent().map(Path::to_path_buf) } else { appimage_root(exe, install) };
+    let Some(root) = root else { return vec![] };
+    let starts_in = exe.parent().unwrap_or(&root).as_os_str().to_os_string();
+    let mut vars = vec![("APPDIR", root.into_os_string()), ("OWD", starts_in)];
+    if apprun {
+        vars.push(("ARGV0", exe.as_os_str().to_os_string()));
+    }
+    if let Some(libs) = appimage_libs(exe, install, pc_libs) {
+        vars.push(("LD_LIBRARY_PATH", libs));
+    }
+    vars
+}
+
+/// Where an AppImage keeps the libraries it brings, inside its folder.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const APPIMAGE_LIB_DIRS: [&str; 6] = ["lib", "lib64", "usr/lib", "usr/lib64", "usr/lib/x86_64-linux-gnu", "usr/lib/aarch64-linux-gnu"];
+
+/// A program inside an unpacked AppImage, started by itself instead of through its AppRun (a
+/// profile that names it, like mkw-recomp's `mkw`): the library folders the AppImage brings, which
+/// its AppRun would have put first. Without them it stops at once ("libvpx.so.6: cannot open
+/// shared object file", code 127). The PC's own list comes after them. None for its AppRun, which
+/// sets its own, and for a program in a folder that isn't an AppImage's.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn appimage_libs(exe: &Path, install: &Path, pc: Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
+    if exe.file_name().is_some_and(|n| n == "AppRun") {
+        return None;
+    }
+    let root = appimage_root(exe, install)?;
+    let mut dirs: Vec<PathBuf> = APPIMAGE_LIB_DIRS.iter().map(|d| root.join(d)).filter(|d| d.is_dir()).collect();
+    if dirs.is_empty() {
+        return None;
+    }
+    let pc = pc.unwrap_or_default();
+    dirs.extend(std::env::split_paths(&pc).filter(|p| !p.as_os_str().is_empty()));
+    std::env::join_paths(dirs).ok()
 }
 
 /// Run a recomp's prepare program, reading `progress 0.4 text` lines from it.
 /// The arguments a game's setup step gets from the options ticked for it (prepare.options), as the
-/// player last set them for that game.
-fn prepare_extra(dir: &Path, pr: &profile::Prepare, picked: &BTreeMap<String, bool>) -> Vec<String> {
+/// player last set them for that game. Options follow the system of the build the game plays
+/// (`build_os`), not the PC's: a Windows build played through Proton gets its Windows options.
+fn prepare_extra(dir: &Path, pr: &profile::Prepare, g: &Installed) -> Vec<String> {
     if pr.options.is_empty() {
         return vec![];
     }
     let (rtx, amd) = dlss::gpu_brands(dir);
-    pr.option_args(assets::os_now(), rtx, amd, picked)
+    pr.option_args(build_os(g), rtx, amd, &g.prepare_opts)
 }
 
 /// The options a game's setup step offers on this PC, with how each is set for it now.
-fn prepare_options_here(dir: &Path, pr: &profile::Prepare, picked: &BTreeMap<String, bool>) -> Vec<Value> {
+fn prepare_options_here(dir: &Path, pr: &profile::Prepare, g: &Installed) -> Vec<Value> {
     let (rtx, amd) = dlss::gpu_brands(dir);
-    pr.options_here(assets::os_now(), rtx, amd)
+    let picked = &g.prepare_opts;
+    pr.options_here(build_os(g), rtx, amd)
         .into_iter()
         .map(|o| serde_json::json!({ "id": o.id, "label": o.label, "note": o.note, "license": o.license.as_ref().map(|l| serde_json::json!({ "name": l.name, "url": l.url })), "on": o.on(picked), "new": !picked.contains_key(&o.id), "required": o.required }))
         .collect()
@@ -4256,12 +4877,12 @@ fn prepare_options_here(dir: &Path, pr: &profile::Prepare, picked: &BTreeMap<Str
 
 /// The setup step doesn't start while a required option this PC is offered is unticked. The
 /// screen holds its button too; this is for anything that asks without it.
-fn required_ticked(dir: &Path, pr: &profile::Prepare, picked: &BTreeMap<String, bool>) -> Res<()> {
+fn required_ticked(dir: &Path, pr: &profile::Prepare, g: &Installed) -> Res<()> {
     if !pr.options.iter().any(|o| o.required) {
         return Ok(());
     }
     let (rtx, amd) = dlss::gpu_brands(dir);
-    let missing = pr.unticked_required(assets::os_now(), rtx, amd, picked);
+    let missing = pr.unticked_required(build_os(g), rtx, amd, &g.prepare_opts);
     let Some(first) = missing.first() else { return Ok(()) };
     Err(Error::Msg(format!("Turn on \"{}\" on the setup screen to set this game up.", first.label)))
 }
@@ -4272,7 +4893,7 @@ fn settle_prepare_opts(st: &App, id: &str, pr: &profile::Prepare) {
     let (rtx, amd) = dlss::gpu_brands(&st.dir);
     let mut l = st.lib.lock().unwrap();
     let Some(g) = l.installed.get_mut(id) else { return };
-    let answers: Vec<(String, bool)> = pr.unanswered(assets::os_now(), rtx, amd, &g.prepare_opts).into_iter().map(|o| (o.id.clone(), o.on(&g.prepare_opts))).collect();
+    let answers: Vec<(String, bool)> = pr.unanswered(build_os(g), rtx, amd, &g.prepare_opts).into_iter().map(|o| (o.id.clone(), o.on(&g.prepare_opts))).collect();
     if answers.is_empty() {
         return;
     }
@@ -4298,7 +4919,7 @@ fn new_prepare_options(st: &App, id: &str) -> Vec<String> {
         return vec![];
     }
     let (rtx, amd) = dlss::gpu_brands(&st.dir);
-    pr.unanswered(assets::os_now(), rtx, amd, &g.prepare_opts).into_iter().map(|o| o.id.clone()).collect()
+    pr.unanswered(build_os(&g), rtx, amd, &g.prepare_opts).into_iter().map(|o| o.id.clone()).collect()
 }
 
 // ---------- plain copies of compressed images ----------
@@ -4365,12 +4986,17 @@ fn set_prepare_opts(st: State<'_, App>, id: String, opts: BTreeMap<String, bool>
     Ok(())
 }
 
-/// A build from what the setup step kept that didn't work: what it said, then that the player's
-/// copy builds it instead. (What it said last may not end a sentence.)
+/// A build from what the setup step kept that didn't work: its first line, then that the player's
+/// copy builds it instead, then what the step printed, on lines of their own as before.
 fn kept_failed(said: &str) -> String {
-    let said = said.trim_end();
-    let stop = if said.ends_with(['.', '!', '?']) { "" } else { "." };
-    format!("{said}{stop} Choose your copy of the game to build it from that.")
+    let (head, printed) = said.split_once('\n').unwrap_or((said, ""));
+    let head = head.trim_end();
+    let stop = if head.ends_with(['.', '!', '?']) { "" } else { "." };
+    let line = format!("{head}{stop} You can also choose your copy of the game to build it from that.");
+    if printed.is_empty() {
+        return line;
+    }
+    format!("{line}\n{printed}")
 }
 
 /// What the setup step is run with: its own arguments, then those of the options the player
@@ -4382,11 +5008,410 @@ fn prepare_args(pr: &profile::Prepare, install: &Path, copy: Option<&Path>, extr
     named.map(|a| profile::fill(a, install, copy)).collect()
 }
 
+#[cfg(target_os = "linux")]
+extern "C" {
+    // Variadic in C, so declared as it is there.
+    fn prctl(option: std::ffi::c_int, ...) -> std::ffi::c_int;
+    fn getppid() -> std::ffi::c_int;
+}
+
+/// The setup step is sent SIGKILL when the thread that started it ends, the launcher killed
+/// with it. (That thread waits for the step, so it never ends first otherwise.) prctl and
+/// getppid are async-signal-safe, as pre_exec requires.
+#[cfg(target_os = "linux")]
+fn die_with_launcher(c: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    const PR_SET_PDEATHSIG: std::ffi::c_int = 1;
+    const SIGKILL: std::ffi::c_ulong = 9;
+    let launcher = std::process::id() as std::ffi::c_int;
+    unsafe {
+        c.pre_exec(move || {
+            prctl(PR_SET_PDEATHSIG, SIGKILL);
+            // The launcher already gone between the fork and here (the signal only comes for a
+            // death after it's asked for): the step doesn't start. Its parent is then init (1),
+            // or the session's reaper (systemd, Flatpak, a container): either way not the launcher.
+            if getppid() != launcher {
+                return Err(std::io::Error::other("the launcher is gone"));
+            }
+            Ok(())
+        });
+    }
+}
+
+/// A process put in a job of its own that Windows ends, with what it started, when the job's
+/// last handle closes without being let go: when the launcher is killed or crashes and Windows
+/// closes its handles. Dropped while the launcher runs (the step ended or was stopped), the job
+/// is let go first, so what the step left running on purpose (a runtime installer it started
+/// without waiting, a helper) goes on as it did before.
+#[cfg(windows)]
+mod win_job {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE};
+
+    pub struct Job(HANDLE);
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = set_limits(self.0, JOB_OBJECT_LIMIT(0));
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    unsafe fn set_limits(job: HANDLE, flags: JOB_OBJECT_LIMIT) -> windows::core::Result<()> {
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = flags;
+        let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info as *const _ as *const std::ffi::c_void, size)
+    }
+
+    /// Whether a process is still in the job: one the step started and left running, after the
+    /// step itself ended.
+    pub fn has_processes(job: &Job) -> bool {
+        accounting(job).is_some_and(|info| info.ActiveProcesses > 0)
+    }
+
+    /// The CPU time every process in the job has used so far, ended ones too (in 100 ns ticks): when
+    /// it grows, what the step left running is still working.
+    pub fn cpu_time(job: &Job) -> u64 {
+        let Some(info) = accounting(job) else { return 0 };
+        let total = info.TotalUserTime.saturating_add(info.TotalKernelTime);
+        u64::try_from(total).unwrap_or(0)
+    }
+
+    /// Ends every process in the job, those whose parent has already ended too (which
+    /// `taskkill /T` can't find).
+    pub fn end_all(job: &Job) {
+        use windows::Win32::System::JobObjects::TerminateJobObject;
+        unsafe {
+            let _ = TerminateJobObject(job.0, 1);
+        }
+    }
+
+    fn accounting(job: &Job) -> Option<windows::Win32::System::JobObjects::JOBOBJECT_BASIC_ACCOUNTING_INFORMATION> {
+        use windows::Win32::System::JobObjects::{JobObjectBasicAccountingInformation, QueryInformationJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION};
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        let size = std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32;
+        let asked = unsafe { QueryInformationJobObject(Some(job.0), JobObjectBasicAccountingInformation, &mut info as *mut _ as *mut std::ffi::c_void, size, None) };
+        asked.ok().map(|_| info)
+    }
+
+    /// None when Windows won't make the job: the process then runs as it did before, outside one.
+    pub fn kill_on_close(child: &std::process::Child) -> Option<Job> {
+        use std::os::windows::io::AsRawHandle;
+        unsafe {
+            let job = Job(CreateJobObjectW(None, windows::core::PCWSTR::null()).ok()?);
+            set_limits(job.0, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE).ok()?;
+            AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle())).ok()?;
+            Some(job)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        fn ping() -> std::process::Child {
+            std::process::Command::new("cmd").args(["/c", "ping -n 30 127.0.0.1 > nul"]).spawn().unwrap()
+        }
+
+        fn ended(step: &mut std::process::Child) -> bool {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while step.try_wait().unwrap().is_none() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            step.try_wait().unwrap().is_some()
+        }
+
+        /// The launcher gone (Windows closes its handle to the job, nothing let go): the step ends.
+        #[test]
+        fn a_step_ends_when_the_launcher_is_gone() {
+            let mut step = ping();
+            let job = super::kill_on_close(&step).expect("a job");
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(step.try_wait().unwrap().is_none(), "still running while the job is held");
+            let handle = job.0;
+            std::mem::forget(job);
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(handle);
+            }
+            assert!(ended(&mut step), "ended with the launcher");
+        }
+
+        /// The job dropped while the launcher runs: what's still in it goes on.
+        #[test]
+        fn a_dropped_job_leaves_what_runs_in_it() {
+            let mut step = ping();
+            let job = super::kill_on_close(&step).expect("a job");
+            drop(job);
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            assert!(step.try_wait().unwrap().is_none(), "still running after the drop");
+            // The whole tree, ping too: it's out of the job now, so nothing else would end it.
+            crate::kill_process_tree(&mut step);
+        }
+    }
+}
+
 /// How long a setup step may print nothing before it's given up on.
 const SILENT_FOR: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
-fn run_prepare(pr: &profile::Prepare, install: &Path, copy: Option<&Path>, extra: &[String], report: &dyn Fn(f32, String), stopped: &dyn Fn() -> bool) -> Result<(), String> {
+/// How long what a setup step handed its build to may go without printing anything or using the
+/// CPU, while the step's `done` files are still missing, before it's taken as stuck.
+const HANDOFF_IDLE_FOR: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// How often the CPU time of what a setup step left running is read (Linux reads every process's
+/// /proc entry for it).
+const CPU_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The step's own program ended well and left a build running, which then ended (or went idle)
+/// without leaving the step's `done` files.
+const HANDOFF_UNFINISHED: &str = "Its setup step's program finished, but the files it was building never appeared.";
+
+/// What the setup shows while the step's own program has ended and what it handed off to builds.
+const STILL_BUILDING: &str = "Still building…";
+
+/// How many of its last lines a setup step that failed shows the player: enough for a reason that
+/// runs over a few lines (an install hint, the top of a stack trace), never the whole output.
+const SAID_LINES: usize = 10;
+
+/// What a setup step printed last, progress lines left out: its last SAID_LINES lines, each as
+/// a terminal would show it.
+#[derive(Default)]
+struct LastSaid(std::collections::VecDeque<String>);
+
+impl LastSaid {
+    fn push(&mut self, line: &str) {
+        let line = plain_line(line);
+        if line.is_empty() {
+            return;
+        }
+        if self.0.len() == SAID_LINES {
+            self.0.pop_front();
+        }
+        self.0.push_back(line);
+    }
+
+    fn text(&self) -> String {
+        Vec::from(self.0.clone()).join("\n")
+    }
+}
+
+/// A line a program printed, as a terminal shows it: colour codes taken out, and only what came
+/// after its last carriage return (a progress bar drawn over itself). Long lines are cut.
+fn plain_line(line: &str) -> String {
+    let shown = line.rsplit('\r').next().unwrap_or(line);
+    without_codes(shown).trim().chars().take(300).collect()
+}
+
+/// A line without its colour and cursor codes, which a log file would show as junk.
+fn without_codes(line: &str) -> String {
+    let mut out = String::new();
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        // ESC [ ... then one of @ to ~: a colour or cursor code.
+        if chars.next() != Some('[') {
+            continue;
+        }
+        for c in chars.by_ref() {
+            if ('@'..='~').contains(&c) {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// A setup step that stopped with an error code: the launcher's line, then what it printed last
+/// on lines of their own. The UI translates the first line and shows the rest as it was printed.
+/// How a failed setup step that said one of its inputs is wrong comes back: `WRONG_INPUT|<id>|<reason>`
+/// on a line of its own, then the failure as it reads without it. Easy Setup marks that row wrong.
+const WRONG_INPUT: &str = "WRONG_INPUT|";
+
+fn wrong_input(id: &str, reason: &str, failed: &str) -> String {
+    format!("{WRONG_INPUT}{id}|{reason}\n{failed}")
+}
+
+/// A wrong input is kept only when it names a file the player picks for this game (the copy is
+/// said as `game`, its box on the setup screen). Any other id is dropped: the failure reads as before.
+fn named_wrong(e: String, p: &profile::Profile) -> String {
+    let Some(rest) = e.strip_prefix(WRONG_INPUT) else { return e };
+    let (line, failed) = rest.split_once('\n').unwrap_or((rest, ""));
+    let (id, reason) = line.split_once('|').unwrap_or((line, ""));
+    if !p.inputs.iter().any(|i| i.id == id && i.picked()) {
+        return failed.to_string();
+    }
+    let main = p.main_input().is_some_and(|m| m.id == id);
+    wrong_input(if main { "game" } else { id }, reason, failed)
+}
+
+fn step_failed(code: &str, said: &str) -> String {
+    let head = format!("Its setup step stopped with code {code}.");
+    with_said(&head, said)
+}
+
+/// The launcher's line, then what the step printed last on lines of their own (when it did).
+fn with_said(head: &str, said: &str) -> String {
+    if said.is_empty() {
+        return head.to_string();
+    }
+    format!("{head}\n{said}")
+}
+
+/// A setup step's `done` files as they were before it started: when each was last written, or
+/// None when it wasn't there.
+struct DoneBefore(Vec<(PathBuf, Option<std::time::SystemTime>)>);
+
+impl DoneBefore {
+    fn note(pr: &profile::Prepare, install: &Path) -> Self {
+        let written = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        DoneBefore(pr.done_paths(install).into_iter().map(|p| (p.clone(), written(&p))).collect())
+    }
+
+    /// Whether this run finished the build: every `done` file there and written since it started
+    /// (the last build's files don't count: they're there before an update's build has begun), or
+    /// all there and the step said it was already built (`progress 1`). None: the step lists none.
+    fn finished(&self, already_built: bool) -> Option<bool> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let written = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let all_there = self.0.iter().all(|(p, _)| p.exists());
+        let all_new = self.0.iter().all(|(p, before)| written(p).is_some_and(|w| before.is_none_or(|b| w != b)));
+        Some(all_new || (all_there && already_built))
+    }
+}
+
+/// Start a program that may have only just been written (unpacked with the game). On Linux,
+/// another thread starting a program at that moment holds the new file open for a few
+/// milliseconds, and starting it fails with "Text file busy": it's tried again for up to half a
+/// second.
+fn spawn_just_written(c: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    for _ in 0..20 {
+        match c.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => std::thread::sleep(std::time::Duration::from_millis(25)),
+            started => return started,
+        }
+    }
+    c.spawn()
+}
+
+/// Whether a process is left in a process group: the setup step's (process_group(0) made the
+/// step's id the group's), after the step itself ended.
+#[cfg(unix)]
+fn group_has_processes(group: u32) -> bool {
+    extern "C" {
+        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    let Ok(group) = std::ffi::c_int::try_from(group) else { return false };
+    // Signal 0 sends nothing: it only says whether the group still has a process in it.
+    unsafe { kill(-group, 0) == 0 }
+}
+
+/// Ends every process in the setup step's group, those whose parent has already ended too.
+#[cfg(unix)]
+fn end_group(group: u32) {
+    extern "C" {
+        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const SIGKILL: std::ffi::c_int = 9;
+    let Ok(group) = std::ffi::c_int::try_from(group) else { return };
+    unsafe {
+        kill(-group, SIGKILL);
+    }
+}
+
+/// The CPU time the processes in a group use now, in clock ticks: when it grows, what the setup
+/// step left running is still working. Linux reads it from /proc.
+#[cfg(target_os = "linux")]
+fn group_cpu_time(group: u32) -> u64 {
+    let Ok(dir) = std::fs::read_dir("/proc") else { return 0 };
+    let mut total = 0u64;
+    for e in dir.flatten() {
+        let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else { continue };
+        total += stat_cpu_in_group(&stat, group).unwrap_or(0);
+    }
+    total
+}
+
+/// A /proc/<pid>/stat line's CPU time (utime + stime), when the process is in the group. The
+/// program's name, in brackets, can hold spaces: the fields are counted after its last ')'.
+#[cfg(any(target_os = "linux", test))]
+fn stat_cpu_in_group(stat: &str, group: u32) -> Option<u64> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // After the name: state, ppid, pgrp, ... utime is the 14th field of the line, stime the 15th.
+    if fields.get(2)?.parse::<u32>().ok()? != group {
+        return None;
+    }
+    let user: u64 = fields.get(11)?.parse().ok()?;
+    let system: u64 = fields.get(12)?.parse().ok()?;
+    Some(user + system)
+}
+
+/// The same on a Mac, which has no /proc: what `ps` says for the group, in hundredths of a second.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn group_cpu_time(group: u32) -> u64 {
+    let Ok(out) = std::process::Command::new("ps").args(["-A", "-o", "pgid=", "-o", "time="]).output() else { return 0 };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut total = 0u64;
+    for line in text.lines() {
+        let mut w = line.split_whitespace();
+        let in_group = w.next().and_then(|g| g.parse::<u32>().ok()) == Some(group);
+        if !in_group {
+            continue;
+        }
+        total += w.next().map(ps_hundredths).unwrap_or(0);
+    }
+    total
+}
+
+/// A time as `ps` writes it ("1-02:03:04", "2:03.45", "0:00.03"), in hundredths of a second.
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+fn ps_hundredths(time: &str) -> u64 {
+    let (days, clock) = time.split_once('-').unwrap_or(("0", time));
+    let mut secs = 0f64;
+    for part in clock.split(':') {
+        secs = secs * 60.0 + part.parse::<f64>().unwrap_or(0.0);
+    }
+    let days: f64 = days.parse().unwrap_or(0.0);
+    ((days * 86400.0 + secs) * 100.0).round() as u64
+}
+
+/// Sends each line a setup step prints, until it closes its output. Read as bytes, not with
+/// `lines()`: that stops at the first line that isn't UTF-8 (a step printing in its Windows code
+/// page, or Latin-1), and the pipe closing with it ends the step on its next write.
+fn send_lines(from: impl std::io::Read, to: std::sync::mpsc::Sender<String>) {
     use std::io::BufRead;
+    let mut from = std::io::BufReader::new(from);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        // Its output closed (0 bytes), or broken.
+        let read = from.read_until(b'\n', &mut line).unwrap_or(0);
+        if read == 0 {
+            return;
+        }
+        let text = line.strip_suffix(b"\n").unwrap_or(&line);
+        let text = text.strip_suffix(b"\r").unwrap_or(text);
+        // Still read when nobody listens: a helper the step left running keeps printing.
+        let _ = to.send(String::from_utf8_lossy(text).into_owned());
+    }
+}
+
+/// Runs the recomp's setup step. `writing` is called once the step has started, when it can
+/// write over the last build; a step that can't start (its program missing, no room, no Proton)
+/// never calls it. `out` gets every line it prints (the full log the player can open or send).
+fn run_prepare(pr: &profile::Prepare, install: &Path, copy: Option<&Path>, extra: &[String], report: &dyn Fn(f32, String), stopped: &dyn Fn() -> bool, writing: &dyn Fn(), out: Option<&std::fs::File>) -> Result<(), String> {
+    run_prepare_idle(pr, install, copy, extra, report, stopped, writing, out, HANDOFF_IDLE_FOR)
+}
+
+/// `run_prepare`, with how long a build it handed off to may sit idle (tests give it seconds).
+#[allow(clippy::too_many_arguments)]
+fn run_prepare_idle(pr: &profile::Prepare, install: &Path, copy: Option<&Path>, extra: &[String], report: &dyn Fn(f32, String), stopped: &dyn Fn() -> bool, writing: &dyn Fn(), out: Option<&std::fs::File>, idle_for: std::time::Duration) -> Result<(), String> {
+    use std::io::Write;
     let exe = pr.program_in(install).ok_or("Its setup program is missing. Reinstall the game.")?;
     // On Linux an AppImage is never run, its setup step included: Play unpacks the game first.
     if cfg!(target_os = "linux") && exe.extension().is_some_and(|x| x.eq_ignore_ascii_case("appimage")) {
@@ -4396,7 +5421,7 @@ fn run_prepare(pr: &profile::Prepare, install: &Path, copy: Option<&Path>, extra
         return Err(setup_temp::NO_ROOM.into());
     }
     // A temp folder of its own on the game's drive, taken away however this returns.
-    let temp = setup_temp::SetupTemp::make(install)?;
+    let mut temp = setup_temp::SetupTemp::make(install)?;
     let data = profile::data_dir(install);
     let _ = std::fs::create_dir_all(&data);
     // A Windows step on Linux (a Windows-only game's builder): through the same Proton the game
@@ -4423,11 +5448,11 @@ fn run_prepare(pr: &profile::Prepare, install: &Path, copy: Option<&Path>, extra
     for (k, v) in temp.env() {
         c.env(k, as_given(v));
     }
-    // An unpacked AppImage's AppRun, run for its setup step: what its runtime would have set.
-    if exe.file_name().map(|n| n == "AppRun").unwrap_or(false) {
-        if let Some(dir) = exe.parent() {
-            c.env("APPDIR", dir).env("ARGV0", &exe);
-        }
+    // A setup step in an unpacked AppImage (its AppRun, or a program named inside it): what the
+    // AppImage's runtime would have set.
+    #[cfg(target_os = "linux")]
+    for (k, v) in appimage_vars(&exe, install, sysenv::for_games("LD_LIBRARY_PATH")) {
+        c.env(k, v);
     }
     c.args(&args).current_dir(exe.parent().unwrap_or(install)).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     #[cfg(windows)]
@@ -4441,48 +5466,134 @@ fn run_prepare(pr: &profile::Prepare, install: &Path, copy: Option<&Path>, extra
         use std::os::unix::process::CommandExt;
         c.process_group(0);
     }
-    let mut child = c.spawn().map_err(|e| if is_blocked(&e) { "Windows Security stopped its setup program.".to_string() } else { format!("Couldn't run its setup program: {e}") })?;
+    // The launcher killed or crashing (no Exit to stop it): on Linux the step goes with it.
+    #[cfg(target_os = "linux")]
+    die_with_launcher(&mut c);
+    // The last build's `done` files as they are now: only ones written again count as this run's.
+    let done_before = DoneBefore::note(pr, install);
+    let mut child = spawn_just_written(&mut c).map_err(|e| if is_blocked(&e) { "Windows Security stopped its setup program.".to_string() } else { format!("Couldn't run its setup program: {e}") })?;
+    // Started: from here it can write over the last build. (Not before: a step Windows Security
+    // blocked never ran.)
+    writing();
+    // On Windows the same, through a job that ends the step (and what it started) when the
+    // launcher is gone. Held until the step is.
+    #[cfg(windows)]
+    let job = win_job::kill_on_close(&child);
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     if let Some(o) = child.stdout.take() {
         let tx = tx.clone();
-        std::thread::spawn(move || {
-            for l in std::io::BufReader::new(o).lines().map_while(Result::ok) {
-                let _ = tx.send(l);
-            }
-        });
+        std::thread::spawn(move || send_lines(o, tx));
     }
     if let Some(e) = child.stderr.take() {
         let tx = tx.clone();
-        std::thread::spawn(move || {
-            for l in std::io::BufReader::new(e).lines().map_while(Result::ok) {
-                let _ = tx.send(l);
-            }
-        });
+        std::thread::spawn(move || send_lines(e, tx));
     }
     drop(tx);
-    // What it said last (not a progress line): when it stops on an error, that's usually why.
-    let mut said = String::new();
+    // What it said last (not progress lines): when it stops on an error, that's usually why.
+    let mut said = LastSaid::default();
     // Whether it said Windows' path limit stopped it, on any line: the reason is usually followed
     // by a stack trace.
     let mut too_long = false;
     // When it last printed anything: a step that goes quiet for SILENT_FOR has stopped working.
     let mut heard = Instant::now();
-    let read = |said: &mut String, too_long: &mut bool, heard: &mut Instant| {
+    // How far its last progress line said it was, kept on the bar while a hand-off builds.
+    let pct_said = std::cell::Cell::new(0.0f32);
+    // The last input it said is wrong (`wrong-input <id> <reason>`): when it then fails, that's why.
+    let wrong_said: std::cell::RefCell<Option<(String, String)>> = std::cell::RefCell::new(None);
+    let read = |said: &mut LastSaid, too_long: &mut bool, heard: &mut Instant| {
         while let Ok(l) = rx.try_recv() {
             *heard = Instant::now();
+            // Every line, progress ones too: the full log is for whoever reads it to fix it.
+            if let Some(mut f) = out {
+                let _ = writeln!(f, "{}", without_codes(&l));
+            }
             let mut w = l.splitn(3, ' ');
-            if w.next() == Some("progress") {
+            let first = w.next();
+            if first == Some("wrong-input") {
+                if let Some(id) = w.next().map(str::trim).filter(|id| !id.is_empty()) {
+                    *wrong_said.borrow_mut() = Some((id.to_string(), plain_line(w.next().unwrap_or(""))));
+                }
+            } else if first == Some("progress") {
                 let pct = w.next().and_then(|x| x.parse::<f32>().ok()).unwrap_or(0.0).clamp(0.0, 1.0);
+                pct_said.set(pct);
                 report(pct, w.next().unwrap_or("").trim().to_string());
             } else if !l.trim().is_empty() {
-                *said = l.trim().chars().take(300).collect();
+                said.push(&l);
                 *too_long |= setup_temp::says_too_long(&l);
             }
         }
     };
+    // Whether a process the step started is still running (in its job or group), and the CPU time
+    // all of them have used.
+    let pid = child.id();
+    #[cfg(unix)]
+    let left_running = || group_has_processes(pid);
+    #[cfg(windows)]
+    let left_running = || job.as_ref().is_some_and(win_job::has_processes);
+    #[cfg(unix)]
+    let cpu_time = || group_cpu_time(pid);
+    #[cfg(windows)]
+    let cpu_time = || job.as_ref().map(win_job::cpu_time).unwrap_or(0);
+    // Whatever the step started, ended: its job on Windows (which reaches processes whose parent
+    // has already ended), its group elsewhere, and the step itself when it still runs.
+    let end_step = |child: &mut std::process::Child| {
+        #[cfg(windows)]
+        if let Some(j) = job.as_ref() {
+            win_job::end_all(j);
+        }
+        #[cfg(unix)]
+        end_group(pid);
+        kill_process_tree(child);
+    };
+    // Set once the step's own program has ended well but left its build running (handed off to
+    // another program) with its `done` files not written yet: the setup waits for them.
+    let mut handoff: Option<Handoff> = None;
+    // Whether this run has built it: its `done` files written again, or it said it was already built.
+    let built = || done_before.finished(pct_said.get() >= 1.0);
     loop {
         read(&mut said, &mut too_long, &mut heard);
-        if let Ok(Some(s)) = child.try_wait() {
+        if let Some(h) = handoff.as_mut() {
+            if built() == Some(true) {
+                // Built. Anything still running (a helper that stays) keeps its temp folder.
+                if left_running() {
+                    temp.leave();
+                }
+                return Ok(());
+            }
+            let gone = !left_running();
+            h.look(&cpu_time, heard);
+            let idle = h.idle_for() > idle_for;
+            // Its last program ended right after writing the last of them.
+            if gone && built() == Some(true) {
+                return Ok(());
+            }
+            if gone || idle {
+                if idle {
+                    end_step(&mut child);
+                }
+                // The last of what it printed, which can arrive just after it closed.
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                read(&mut said, &mut too_long, &mut heard);
+                let said = said.text();
+                trail::note(format!("Setup step's hand-off ended without its done files ({}); it said last: {}", if idle { "idle" } else { "gone" }, said.replace('\n', " | ")));
+                return Err(with_said(HANDOFF_UNFINISHED, &said));
+            }
+            h.show(&said, pct_said.get(), report);
+        } else if let Ok(Some(s)) = child.try_wait() {
+            let left = left_running();
+            // A step that hands its build off (starts the builder and ends) is waited for, until its
+            // `done` files are written again. A step with no `done` list can't be told finished: it's done
+            // when its program is, as before.
+            if s.success() && left && built() == Some(false) {
+                trail::note("Setup step's program ended and left its build running: waiting for its done files.");
+                handoff = Some(Handoff::new(cpu_time()));
+                continue;
+            }
+            // What the step started and left running (a helper) goes on with the temp folder it
+            // was given, so the folder stays until the next setup run.
+            if left {
+                temp.leave();
+            }
             if s.success() {
                 return Ok(());
             }
@@ -4490,24 +5601,79 @@ fn run_prepare(pr: &profile::Prepare, install: &Path, copy: Option<&Path>, extra
             std::thread::sleep(std::time::Duration::from_millis(150));
             read(&mut said, &mut too_long, &mut heard);
             let code = s.code().map(|c| c.to_string()).unwrap_or_else(|| "a signal".into());
-            trail::note(format!("Setup step stopped with code {code}; it said last: {said}"));
+            let said = said.text();
+            trail::note(format!("Setup step stopped with code {code}; it said last: {}", said.replace('\n', " | ")));
+            if let Some((id, reason)) = wrong_said.take() {
+                return Err(wrong_input(&id, &reason, &step_failed(&code, &said)));
+            }
             if cfg!(windows) && too_long {
                 return Err(setup_temp::too_long_with(&said));
             }
-            return Err(if said.is_empty() { format!("Its setup step stopped with code {code}.") } else { format!("Its setup step stopped with code {code}: {said}") });
+            return Err(step_failed(&code, &said));
         }
         // No time limit: a full build on a Steam Deck can take hours. Only a step that has printed
         // nothing for SILENT_FOR is given up on, and Cancel stops it any time.
         if stopped() || heard.elapsed() > SILENT_FOR {
-            kill_process_tree(&mut child);
+            end_step(&mut child);
             return Err(if stopped() { "Stopped.".into() } else { "Its setup step stopped answering: it printed nothing for an hour.".into() });
         }
         std::thread::sleep(std::time::Duration::from_millis(60));
     }
 }
 
-/// Skip Easy Setup for every game (the Settings switch). Each game keeps its own mode under it, so
-/// turning it off again leaves every game as it was.
+/// A setup step's build, handed off to a program the step started before it ended: whether it's
+/// still working (printing, or using the CPU), and what the setup shows meanwhile.
+struct Handoff {
+    cpu: u64,
+    /// When the CPU time last grew (or the wait started).
+    busy: Instant,
+    /// When the CPU time was last read.
+    looked: Instant,
+    /// When it last printed anything.
+    heard: Instant,
+    /// The line the setup shows now, so it's sent only when it changes.
+    shown: Option<String>,
+}
+
+impl Handoff {
+    fn new(cpu: u64) -> Self {
+        let now = Instant::now();
+        Handoff { cpu, busy: now, looked: now, heard: now, shown: None }
+    }
+
+    /// Notes what it did since: printed (`heard`), or used more CPU time (read every CPU_EVERY).
+    fn look(&mut self, cpu_time: &dyn Fn() -> u64, heard: Instant) {
+        self.heard = self.heard.max(heard);
+        if self.looked.elapsed() < CPU_EVERY {
+            return;
+        }
+        self.looked = Instant::now();
+        let cpu = cpu_time();
+        if cpu > self.cpu {
+            self.busy = self.looked;
+        }
+        self.cpu = cpu;
+    }
+
+    /// How long it has done nothing: no line printed, no CPU time used.
+    fn idle_for(&self) -> std::time::Duration {
+        self.busy.max(self.heard).elapsed()
+    }
+
+    /// "Still building…", with the last line it printed under it, kept at the step's last %.
+    fn show(&mut self, said: &LastSaid, pct: f32, report: &dyn Fn(f32, String)) {
+        let last = said.0.back().map(String::as_str).unwrap_or("");
+        let text = with_said(STILL_BUILDING, last);
+        if self.shown.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        report(pct, text.clone());
+        self.shown = Some(text);
+    }
+}
+
+/// Easy Setup off for new games (the Settings switch, stored as `easy_skip_all`). A game takes it as
+/// its own mode when it's installed; games already installed keep theirs, whichever way it goes.
 fn easy_skipped_for_all(ui: &Value) -> bool {
     ui.get("easy_skip_all").and_then(Value::as_bool).unwrap_or(false)
 }
@@ -4526,38 +5692,22 @@ fn take_skip_choice(ui: &mut Value, id: &str) -> bool {
     list.len() != before
 }
 
-/// The player sets this game up their own way (Skip Easy Setup): its own mode once installed, or
-/// the tick in its menu before. A game of several in one recomp follows its recomp.
-fn player_sets_up(st: &App, id: &str) -> bool {
-    let rid = setup_record_id(st, id);
-    let l = st.lib.lock().unwrap();
-    let all = easy_skipped_for_all(&l.settings.ui);
-    match l.installed.get(&rid) {
-        Some(g) => g.player_sets_up(all),
-        None => easy_skipped(&l.settings.ui, id),
-    }
+/// A game being installed for the first time skips Easy Setup: its own tick (taken off the list),
+/// or Easy Setup off for new games in Settings.
+fn fresh_install_skips(ui: &mut Value, id: &str) -> bool {
+    let ticked = take_skip_choice(ui, id);
+    ticked || easy_skipped_for_all(ui)
 }
 
-/// Catalog games the launcher can set up itself (copy and settings): the "Easy setup" ones.
-/// (Skipping it is the page's to apply: the game still can be set up this way.)
-#[tauri::command(async)]
-fn easy_setup(st: State<'_, App>) -> Vec<String> {
-    let cat = cached_catalog(&st);
-    let dirs: HashMap<String, PathBuf> = st.lib.lock().unwrap().installed.values().map(|g| (g.id.clone(), g.path.clone())).collect();
-    let none = PathBuf::new();
-    cat.get("apps")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| {
-                    let id = x.get("id")?.as_str()?;
-                    let repo = x.get("repo").and_then(Value::as_str).unwrap_or("");
-                    let p = profile::find(dirs.get(id).unwrap_or(&none), repo, x)?;
-                    p.easy_setup().then(|| id.to_string())
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+/// The player sets this game up their own way (Skip Easy Setup): its own mode once installed, or
+/// its tick or the Settings switch before. A game of several in one recomp follows its recomp.
+pub(crate) fn player_sets_up(st: &App, id: &str) -> bool {
+    let rid = setup_record_id(st, id);
+    let l = st.lib.lock().unwrap();
+    match l.installed.get(&rid) {
+        Some(g) => g.player_sets_up(),
+        None => easy_skipped(&l.settings.ui, id),
+    }
 }
 
 /// The player's own launch options and automatic updates for a game.
@@ -4570,6 +5720,7 @@ fn set_game_options(st: State<'_, App>, id: String, args: Option<String>, auto_u
             return Err(Error::Msg("Untracked installations don't get automatic updates. Choose a project first.".into()));
         }
         if let Some(a) = args {
+            launch_options::parse(&a).map_err(Error::Msg)?;
             g.args = a.trim().to_string();
         }
         if let Some(a) = auto_update {
@@ -4880,7 +6031,7 @@ const MINE_FIELDS: &[&str] = &["name", "game", "origin", "blurb", "cover", "hero
 /// game, origin, cover, hero, logo), once its releases have a version for this PC. Returns
 /// { id, known, name }.
 #[tauri::command]
-async fn add_github(app: AppHandle, st: State<'_, App>, link: String, info: Option<Value>) -> Res<Value> {
+async fn add_github(_app: AppHandle, st: State<'_, App>, link: String, info: Option<Value>) -> Res<Value> {
     let repo = repo_of_link(&st, &link).await?;
     let cat = catalog::catalog(&st.http, &st.dir, false).await?.data;
     let same = |a: &Value| str_of(a, "repo").eq_ignore_ascii_case(&repo);
@@ -4933,10 +6084,6 @@ async fn add_github(app: AppHandle, st: State<'_, App>, link: String, info: Opti
         list.retain(|e| str_of(e, "id") != id);
         list.push(entry.clone());
         catalog::save_mine(&st.dir, &list)?;
-    }
-    // A Forgejo project's own setup file, read now so Easy Setup shows for it straight away.
-    if fj && catalog::repo_profile(&st.http, &st.dir, &repo, true).await {
-        let _ = app.emit("profiles-fresh", ());
     }
     Ok(json!({"id": id, "known": false, "name": str_of(&entry, "name")}))
 }
@@ -5025,6 +6172,14 @@ fn mark_of<'a>(g: &'a Installed, sub: Option<&str>) -> &'a str {
     own.unwrap_or(&g.set_up)
 }
 
+/// Whether a game's last build was cut short, read as mark_of reads its release: one game of
+/// several's own once it has its own build (or its own cut short), else the whole recomp's. So a
+/// game's own build that worked counts, whatever the recomp's says.
+fn cut_of(g: &Installed, sub: Option<&str>) -> bool {
+    let own = sub.and_then(|s| g.games.get(s)).filter(|x| !x.set_up.is_empty() || x.build_cut);
+    own.map_or(g.build_cut, |x| x.build_cut)
+}
+
 /// Set up, or why not, as Play gives it (`p` scoped to one game of several when it's that game's,
 /// `sub` naming it): from what the library has picked. A setup from an older launcher is read
 /// first, so the answer never comes before it.
@@ -5038,7 +6193,7 @@ fn game_status(st: &App, g: &Installed, p: &profile::Profile, sub: Option<&str>)
         g
     };
     let rows = inputs::rows(p, g, &st.dir).unwrap_or_default();
-    let facts = setup_state::Facts { profile: p, game: g, rows: &rows, set_up: mark_of(g, sub), own_program: false, skipped: false };
+    let facts = setup_state::Facts { profile: p, game: g, rows: &rows, set_up: mark_of(g, sub), cut: cut_of(g, sub), own_program: false, skipped: false };
     setup_state::of(&facts)
 }
 
@@ -5135,7 +6290,7 @@ fn recomp_games(st: State<'_, App>) -> std::collections::BTreeMap<String, GameSe
 fn profile_of(st: &App, id: &str, g: &Installed) -> Option<profile::Profile> {
     let cat = cached_catalog(st);
     let entry = catalog::app(&cat, id).cloned().unwrap_or(Value::Null);
-    profile::find(&g.path, &g.repo, &entry).map(|mut p| {
+    profile::find_for(g, &entry).map(|mut p| {
         p.windows_build = Some(is_windows_build(g));
         // Optional inputs this launcher can't use (newer shared types, DLSS without an RTX card).
         inputs::prepare(&mut p, dlss::applies(&st.dir));
@@ -5205,19 +6360,6 @@ fn copy_ok(need: &profile::GameCopy, copy: &Path, install: &Path, fresh: bool) -
     profile::check_copy(need, copy)
 }
 
-/// The copy a game's own setup takes (an ISO dropped on install.bat): the one picked, none when
-/// the game's files are already where it reads them, or asked for.
-fn copy_for_setup(g: &Installed, p: &profile::Profile) -> Res<Option<PathBuf>> {
-    let Some(main) = p.main_input() else { return Ok(None) };
-    if let Some(c) = inputs::picked(g, &main.id) {
-        return Ok(Some(c));
-    }
-    if main.in_place(&g.path).is_some() {
-        return Ok(None);
-    }
-    Err(Error::Msg(format!("NEED_COPY|{}", main.label)))
-}
-
 /// Easy Setup's answer for a game (`p` scoped to one game of several when it's that game's, `sub`
 /// naming it): set up, or why not. The page and Play read the same one; this one also says the
 /// player's own program and Skip Easy Setup.
@@ -5226,7 +6368,7 @@ fn easy_status(st: &App, id: &str, g: &Installed, p: &profile::Profile, sub: Opt
     let skipped = player_sets_up(st, id);
     if own_program || skipped {
         let rows: Vec<inputs::Row> = vec![];
-        return setup_state::of(&setup_state::Facts { profile: p, game: g, rows: &rows, set_up: "", own_program, skipped });
+        return setup_state::of(&setup_state::Facts { profile: p, game: g, rows: &rows, set_up: "", cut: false, own_program, skipped });
     }
     game_status(st, g, p, sub)
 }
@@ -5466,7 +6608,8 @@ fn game_setup(app: AppHandle, st: State<'_, App>, id: String) -> Option<Setup> {
     let status = if picks_waiting { setup_state::picked_not_set_up() } else { easy_status(&st, &id, &g, &p, sub.as_deref()) };
     let copy = inputs::main_path(&p, &g);
     let system = system_needs(&whole, &g);
-    let rows = inputs::rows(&p, &g, &st.dir).unwrap_or_default();
+    // The copy in the window's box asks for the files its format names, before Set Up keeps it.
+    let rows = inputs::rows(&p, &with_window_copy(&id, &p, g.clone()), &st.dir).unwrap_or_default();
     Some(Setup {
         inputs: rows.into_iter().filter(|r| main.as_ref().map_or(true, |m| m.id != r.id)).collect(),
         inputs_error: inputs::validate(&p).err(),
@@ -5512,7 +6655,7 @@ fn game_setup(app: AppHandle, st: State<'_, App>, id: String) -> Option<Setup> {
         actions: p.actions.iter().map(|a| SetupAction { id: a.id.clone(), label: a.label.clone(), help: a.help.clone(), kind: if a.clear.is_empty() { "open".into() } else { "clear".into() } }).collect(),
         beta: p.from_boot,
         waiting: p.from_boot && p.waiting_for_files(&g.path),
-        prepare_options: p.prepare.as_ref().map(|pr| prepare_options_here(&st.dir, pr, &g.prepare_opts)).unwrap_or_default(),
+        prepare_options: p.prepare.as_ref().map(|pr| prepare_options_here(&st.dir, pr, &g)).unwrap_or_default(),
         prepare_label: p.prepare.as_ref().map(|pr| pr.label.clone()).filter(|l| !l.trim().is_empty()),
         spare: if pick.is_some() || setup_busy(&id) || picks_waiting { None } else { spare_copy(&kept, &p, &st.lib.lock().unwrap().installed.values().cloned().collect::<Vec<_>>()) },
         status,
@@ -5535,7 +6678,7 @@ fn system_needs(p: &profile::Profile, g: &Installed) -> Option<(sysneeds::OsNeed
 /// does. Gives back what it freed, in bytes.
 #[tauri::command]
 async fn free_up_space(st: State<'_, App>, id: String) -> Res<u64> {
-    if st.running.lock().unwrap().contains_key(&id) || st.jobs.lock().unwrap().contains_key(&id) || setup_busy(&id) || st.moving.lock().unwrap().contains(&id) {
+    if st.running.lock().unwrap().contains_key(&id) || st.jobs.lock().unwrap().contains_key(&id) || setup_busy(&id) || files_busy(&st, &id).is_some() {
         return Err(Error::Msg("Close the game or stop setup first.".into()));
     }
     let g = st.lib.lock().unwrap().installed.get(&id).cloned().ok_or_else(|| Error::Msg("It isn't installed.".into()))?;
@@ -5543,7 +6686,7 @@ async fn free_up_space(st: State<'_, App>, id: String) -> Res<u64> {
     let others: Vec<Installed> = st.lib.lock().unwrap().installed.values().cloned().collect();
     let spare = spare_copy(&g, &p, &others).ok_or_else(|| Error::Msg("This game still needs your files, so they stay.".into()))?;
     let all: Vec<PathBuf> = std::iter::once(spare.path.clone()).chain(spare.more.iter().cloned()).collect();
-    let size: u64 = all.iter().map(|f| if f.is_dir() { manage::dir_size(f) } else { std::fs::metadata(f).map(|m| m.len()).unwrap_or(0) }).sum();
+    let size: u64 = all.iter().map(|f| manage::size_of(f)).sum();
     let mut gone = vec![];
     for f in &all {
         let path = f.clone();
@@ -5609,7 +6752,8 @@ fn pick_file(st: &App, id: &str, input: Option<&str>, path: Option<String>, pend
         None => p.main_input(),
     };
     let declared = declared.cloned().ok_or_else(|| Error::Msg("Unknown setup input.".into()))?;
-    let row = inputs::rows(&p, &g, &st.dir).map_err(Error::Msg)?.into_iter().find(|r| r.id == declared.id);
+    let shown = with_window_copy(&rid, &p, g.clone());
+    let row = inputs::rows(&p, &shown, &st.dir).map_err(Error::Msg)?.into_iter().find(|r| r.id == declared.id);
     if !row.is_some_and(|r| r.active) {
         return Err(Error::Msg("That input isn't required by the selected game files.".into()));
     }
@@ -5665,9 +6809,9 @@ fn pick_file(st: &App, id: &str, input: Option<&str>, path: Option<String>, pend
 }
 
 /// A file picked for an input, as it's kept, or why not: the update's own check for an update;
-/// for the main file and any file that says how to tell it's the right one, a .7z or .zip unpacked
-/// first, a folder one level off put right, then the copy's checks. Any other file only has to be
-/// the kind the input takes. The one picked before, picked again, was checked then.
+/// for the main file and any file that says how to tell it's the right one, a .7z, .zip or .rar
+/// unpacked first, a folder one level off put right, then the copy's checks. Any other file only
+/// has to be the kind the input takes. The one picked before, picked again, was checked then.
 fn take_pick(st: &App, p: &profile::Profile, i: &inputs::Input, g: &Installed, path: PathBuf) -> Result<PathBuf, String> {
     if inputs::picked(g, &i.id).as_ref() == Some(&path) {
         return Ok(path);
@@ -5685,7 +6829,7 @@ fn take_pick(st: &App, p: &profile::Profile, i: &inputs::Input, g: &Installed, p
     }
     let need = i.as_copy();
     let mut copy = path;
-    if matches!(profile::packed(&need, &copy).as_deref(), Some("7z" | "zip")) {
+    if matches!(profile::packed(&need, &copy).as_deref(), Some("7z" | "zip" | "rar")) {
         copy = unpack_copy(st, &need, &copy)?;
     }
     // A folder one level off (the one around the game's files, or one inside them): the right one
@@ -5953,7 +7097,15 @@ fn discord_info(st: &App, id: &str) -> (String, String, String) {
 // Async so it runs inside the async runtime, which starting and watching a process needs.
 // With `replace`, any other game that's running is closed first.
 #[tauri::command]
+#[cfg_attr(target_os = "android", allow(unreachable_code, unused_variables))]
 async fn play(app: AppHandle, id: String, replace: Option<bool>, big_picture: Option<bool>, program: Option<String>) -> Res<()> {
+    // Android opens the game's app.
+    #[cfg(target_os = "android")]
+    {
+        let st = app.state::<App>();
+        let id = recomp_of(&st, &id);
+        return android::open(&app, &st, &id);
+    }
     let from_big_picture = big_picture.unwrap_or(false);
     BIG_PICTURE.store(from_big_picture, Ordering::Relaxed);
     // One game of a recomp that carries several starts the recomp (start_game picks the game).
@@ -6000,7 +7152,7 @@ async fn play(app: AppHandle, id: String, replace: Option<bool>, big_picture: Op
     };
     #[cfg(not(windows))]
     let monitor = None;
-    start_game_with_monitor_context(&app, &full, None, monitor)
+    start_game_with_monitor_context(&app, &full, &PlayFrom::default(), monitor)
 }
 
 /// The game being played in each running recomp, by recomp id: its full id when it's one of
@@ -6122,9 +7274,6 @@ fn note_run(st: &App, id: &str, g: &Installed, exe: &Path, args: &[String], cwd:
     if !g.set_up.is_empty() {
         l.push(format!("Set up on: {}", g.set_up));
     }
-    if let Some(s) = &g.setup {
-        l.push(format!("Its own setup: {} ({})", s.display(), if g.setup_done { "done" } else { "not finished" }));
-    }
     if g.exe_rules == u8::MAX {
         l.push("Program: picked by the player".into());
     }
@@ -6145,7 +7294,7 @@ fn run_file(id: &str) -> String {
 }
 
 /// What `note_run` wrote down for the game's last start.
-fn last_run(dir: &Path, id: &str) -> Option<String> {
+pub(crate) fn last_run(dir: &Path, id: &str) -> Option<String> {
     std::fs::read_to_string(dir.join("cache/runs").join(format!("{}.txt", run_file(id)))).ok()
 }
 
@@ -6157,7 +7306,7 @@ fn recent_log(st: State<'_, App>, id: String, since: u64) -> Option<(String, Str
 
 fn recent_log_of(st: &App, id: &str, since: u64) -> Option<(String, String)> {
     let p = recent_log_path(st, id, since)?;
-    let text = std::fs::read(&p).ok()?;
+    let text = log_end(&p);
     let text = String::from_utf8_lossy(&text);
     let lines: Vec<&str> = text.lines().collect();
     let tail = lines[lines.len().saturating_sub(60)..].join("\n");
@@ -6193,7 +7342,8 @@ pub(crate) fn recent_log_path(st: &App, id: &str, since: u64) -> Option<PathBuf>
             }
             let Ok(t) = m.modified() else { continue };
             let secs = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            if secs + 5 >= since && best.as_ref().map(|b| t > b.0).unwrap_or(true) && !old_inside(&p, since) {
+            // A log that says nothing would hide what the game printed.
+            if secs + 5 >= since && best.as_ref().map(|b| t > b.0).unwrap_or(true) && !old_inside(&p, since) && !says_nothing(&p) {
                 best = Some((t, p));
             }
         }
@@ -6204,16 +7354,84 @@ pub(crate) fn recent_log_path(st: &App, id: &str, since: u64) -> Option<PathBuf>
         let m = std::fs::metadata(&p).ok()?;
         let t = m.modified().ok()?;
         let secs = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        (m.len() > 0 && secs + 5 >= since).then_some((t, p))
+        (secs + 5 >= since && !says_nothing(&p)).then_some((t, p))
     });
     // Nor that: ReShade's, when it ran with a look.
     let best = best.or_else(|| {
         let p = st.dir.join("looks").join(&id).join("ReShade.log");
-        let t = std::fs::metadata(&p).ok()?.modified().ok()?;
+        let m = std::fs::metadata(&p).ok()?;
+        let t = m.modified().ok()?;
         let secs = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        (secs + 5 >= since).then_some((t, p))
+        (secs + 5 >= since && !says_nothing(&p)).then_some((t, p))
     });
     best.map(|(_, p)| p)
+}
+
+/// A log with nothing in it to read: empty, or only blank lines, NULs and byte order marks, as a
+/// game leaves when it makes its log at start and closes before writing a line, or when it sizes
+/// the file ahead and never fills it.
+fn says_nothing(p: &Path) -> bool {
+    log_end(p).is_empty()
+}
+
+/// The end of a log as the player reads it: up to its last 64 KB of text, without the blank
+/// lines, NULs and byte order marks after it (a game that sizes its log ahead leaves the rest
+/// padding). Read from the end, so a big log costs no more than a small one; padding is looked
+/// through for up to 8 MB. Empty when the log says nothing.
+fn log_end(p: &Path) -> Vec<u8> {
+    use std::io::{Read, Seek, SeekFrom};
+    const WINDOW: u64 = 64 * 1024;
+    const MAX_PADDING: u64 = 8 * 1024 * 1024;
+    const BOM: &[u8] = b"\xef\xbb\xbf";
+    let Ok(mut f) = std::fs::File::open(p) else { return Vec::new() };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let pad = |c: &u8| c.is_ascii_whitespace() || *c == 0;
+    let mut read = |start: u64, end: u64| -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; (end - start) as usize];
+        f.seek(SeekFrom::Start(start)).ok()?;
+        f.read_exact(&mut buf).ok()?;
+        Some(buf)
+    };
+    // Where the text ends: just after the last byte that isn't padding.
+    let mut end = len;
+    loop {
+        if end == 0 || len - end > MAX_PADDING {
+            return Vec::new();
+        }
+        let start = end.saturating_sub(WINDOW);
+        let Some(buf) = read(start, end) else { return Vec::new() };
+        match buf.iter().rposition(|c| !pad(c)) {
+            Some(i) => {
+                end = start + i as u64 + 1;
+                break;
+            }
+            None => end = start,
+        }
+    }
+    let start = end.saturating_sub(WINDOW);
+    let Some(mut text) = read(start, end) else { return Vec::new() };
+    // Byte order marks between the padding go too.
+    loop {
+        while text.last().is_some_and(pad) {
+            text.pop();
+        }
+        if !text.ends_with(BOM) {
+            break;
+        }
+        text.truncate(text.len() - BOM.len());
+    }
+    if start == 0 {
+        if text.starts_with(BOM) {
+            text.drain(..BOM.len());
+        }
+        if text.iter().all(pad) {
+            text.clear();
+        }
+    } else if let Some(i) = text.iter().position(|&c| c == b'\n') {
+        // Cut mid-line: start at the next whole one.
+        text.drain(..=i);
+    }
+    text
 }
 
 // ---------- Troubleshoot ----------
@@ -6382,6 +7600,17 @@ fn copy_check(st: State<'_, App>, id: String, path: String) -> Option<Value> {
     Some(serde_json::json!({ "found": found, "want": roms::copy_ids(a) }))
 }
 
+/// A game set up with an older profile of ours that couldn't be moved to the player's own settings
+/// (one_road.rs), once the catalog no longer carries that profile: the player sets it up again, and
+/// why it wasn't moved.
+fn set_up_again(g: &Installed, prof: Option<&profile::Profile>) -> Option<Check> {
+    let why = g.one_road.strip_prefix("again: ")?;
+    if prof.is_some() || g.player_sets_up() {
+        return None;
+    }
+    Some(check("warn", "Set it up again: RecompLauncher's older setup for it couldn't be kept", why.to_string(), "setexe"))
+}
+
 /// What could be keeping a game from starting: its files, Windows, what it needs on the PC, the
 /// player's copy, its setup, its folder, and what it printed last time.
 #[tauri::command(async)]
@@ -6406,6 +7635,7 @@ fn troubleshoot(st: State<'_, App>, id: String, code: Option<i64>) -> Res<Vec<Ch
     }
     // The program it starts.
     let prof = profile_of(&st, &id, &g);
+    out.extend(set_up_again(&g, prof.as_ref()));
     let exe = prof.as_ref().and_then(|p| p.command_for(&g.path, inputs::main_path(p, &g).as_deref(), &g.picks, is_windows_build(&g)).map(|(e, _)| e))
         .or_else(|| g.exe.as_ref().map(|e| g.path.join(e)));
     let Some(exe) = exe.filter(|e| e.is_file()) else {
@@ -6522,11 +7752,6 @@ fn troubleshoot(st: State<'_, App>, id: String, code: Option<i64>) -> Res<Vec<Ch
     // Built, but not where it starts from anymore.
     if let (Some(gone), Some(_)) = (prof.as_ref().and_then(|p| p.built_folder_missing(&g.path)), prof.as_ref().and_then(|p| p.main_input()).and_then(|m| g.setup_inputs.get(&m.id))) {
         out.push(check("bad", "The game built from your copy isn't there anymore", gone.display().to_string(), "copy"));
-    }
-    // Its own first-time setup (not when the developer's setup file sets the game up instead).
-    let dev_start = prof.as_ref().map(|p| p.start.is_some() && !p.from_boot).unwrap_or(false);
-    if g.setup.is_some() && !g.setup_done && !dev_start {
-        out.push(check("warn", "Its first-time setup hasn't finished", "Press Play and go through the setup window to the end.", ""));
     }
     // Already open.
     if already_open(&exe) {
@@ -6834,24 +8059,52 @@ fn already_open(exe: &Path) -> bool {
     }
 }
 
-/// A log whose first dated line is from more than a day before `since`: one a game renamed or
-/// copied (log rotation keeps the old file's times), not the one from this start.
+/// A log whose newest dated line is from more than a day before `since`: one a game renamed or
+/// copied (log rotation keeps the old file's times), not the one from this start. A log the game
+/// adds to on every start begins with its first session's date, so its end is read too.
 fn old_inside(p: &Path, since: u64) -> bool {
-    use std::io::Read;
+    let Some(day) = newest_day_in(p) else { return false };
+    day * 86400 + 86400 < since as i64
+}
+
+/// The newest date (days since 1970) written in a log's first 400 bytes or near its end. The end
+/// is read back in 4 KB steps until a step holds a date, up to 256 KB, so a crash that ends in a
+/// long undated backtrace or register dump still finds the dated line before it.
+fn newest_day_in(p: &Path) -> Option<i64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(p).ok()?;
     let mut head = [0u8; 400];
-    let n = std::fs::File::open(p).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
-    let text = String::from_utf8_lossy(&head[..n]);
-    let b = text.as_bytes();
-    for i in 0..b.len().saturating_sub(10) {
+    let n = f.read(&mut head).unwrap_or(0);
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let floor = len.saturating_sub(256 * 1024);
+    let mut end = len;
+    let mut tail = None;
+    while tail.is_none() && end > floor {
+        let start = end.saturating_sub(4096).max(floor);
+        // Each step also reads 9 bytes past its end, so a date cut by the step's edge is still whole.
+        let mut step = vec![0u8; ((end + 9).min(len) - start) as usize];
+        if f.seek(SeekFrom::Start(start)).is_err() || f.read_exact(&mut step).is_err() {
+            break;
+        }
+        tail = days_in(&step).into_iter().max();
+        end = start;
+    }
+    days_in(&head[..n]).into_iter().chain(tail).max()
+}
+
+/// Every date like 2026-11-25 in some bytes, as days since 1970.
+fn days_in(b: &[u8]) -> Vec<i64> {
+    let mut out = vec![];
+    for i in 0..b.len().saturating_sub(9) {
         let d = &b[i..i + 10];
         let digits = |r: std::ops::Range<usize>| d[r].iter().all(u8::is_ascii_digit);
-        if d[0] == b'2' && d[1] == b'0' && digits(0..4) && d[4] == b'-' && digits(5..7) && d[7] == b'-' && digits(8..10) {
-            let num = |r: std::ops::Range<usize>| std::str::from_utf8(&d[r]).ok().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
-            let day = days_from_civil(num(0..4), num(5..7), num(8..10));
-            return day * 86400 + 86400 < since as i64;
+        if !(d[0] == b'2' && d[1] == b'0' && digits(0..4) && d[4] == b'-' && digits(5..7) && d[7] == b'-' && digits(8..10)) {
+            continue;
         }
+        let num = |r: std::ops::Range<usize>| std::str::from_utf8(&d[r]).ok().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+        out.push(days_from_civil(num(0..4), num(5..7), num(8..10)));
     }
-    false
+    out
 }
 
 /// Days since 1970-01-01 for a calendar date.
@@ -6863,6 +8116,20 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146097 + doe - 719468
+}
+
+/// Off Windows, a panic went only to stderr, which nobody sees in Steam's Game Mode or from a desktop
+/// icon: it goes in launcher-trail.log too, with where it happened (#716).
+#[cfg(not(windows))]
+fn note_panics() {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        before(info);
+        let what = info.payload().downcast_ref::<String>().cloned().or_else(|| info.payload().downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+        let at = info.location().map(|l| format!(" at {}:{}", l.file(), l.line())).unwrap_or_default();
+        let thread = std::thread::current().name().unwrap_or("a helper thread").to_string();
+        trail::note_if_free(format!("Panic on {thread}{at}: {what}"));
+    }));
 }
 
 /// The launcher stopping before its window opened (Windows without a working WebView2, say) said
@@ -6878,11 +8145,12 @@ fn say_why_it_stopped() {
         }
         let what = info.payload().downcast_ref::<String>().cloned().or_else(|| info.payload().downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
         trail::note(format!("The launcher stopped: {what}"));
-        let low = what.to_lowercase();
-        let text = if low.contains("webview2") || low.contains("webview") {
-            format!("RecompLauncher couldn't open its window, because Microsoft Edge WebView2 is missing or broken on this PC.\n\nInstall the WebView2 Runtime from Microsoft (search for \"WebView2 Runtime\"), then open RecompLauncher again.\n\n{what}")
+        // Every window that fails to open reads "failed to create webview: WebView2 error", so the
+        // text can't tell a missing WebView2 from anything else: ask WebView2 for its version.
+        let text = if webview2_missing() {
+            format!("RecompLauncher couldn't open its window, because Microsoft Edge WebView2 isn't installed on this PC.\n\nInstall the WebView2 Runtime from Microsoft (search for \"WebView2 Runtime\"), then open RecompLauncher again.\n\n{what}")
         } else {
-            format!("RecompLauncher couldn't start.\n\n{what}")
+            format!("RecompLauncher couldn't start.\n\n{what}\n\nPlease report this at https://github.com/elripalda/RecompLauncher/issues and attach launcher-trail.log from %APPDATA%\\com.recomplauncher.app.")
         };
         #[link(name = "user32")]
         extern "system" {
@@ -6896,17 +8164,57 @@ fn say_why_it_stopped() {
     }));
 }
 
+/// True only when WebView2 says for sure it isn't there. It asks from a thread of its own: a panic
+/// inside the panic hook would end the launcher without the box, and a helper's panic only fails
+/// the join. Anything it can't tell counts as not missing.
+#[cfg(windows)]
+fn webview2_missing() -> bool {
+    let Ok(asking) = std::thread::Builder::new().spawn(tauri::webview_version) else {
+        return false;
+    };
+    matches!(asking.join(), Ok(Err(_)))
+}
+
 /// Where what a game printed on its last start is kept.
 pub(crate) fn game_output_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join("game-output").join(log_name(id))
+}
+
+/// A game id as a log's file name.
+fn log_name(id: &str) -> String {
     let safe: String = id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-    dir.join("game-output").join(format!("{safe}.log"))
+    format!("{safe}.log")
 }
 
 /// A fresh file for what a game prints on this start (the last start's is replaced).
 fn game_output_file(dir: &Path, id: &str) -> Option<std::fs::File> {
-    let p = game_output_path(dir, id);
+    fresh_file(&game_output_path(dir, id))
+}
+
+/// Where everything a game's setup step printed on its last run is kept: the full log behind
+/// the few lines a failed setup shows.
+pub(crate) fn setup_output_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join("setup-output").join(log_name(id))
+}
+
+/// A fresh file for what the setup step prints on this run (the last run's is replaced).
+fn setup_output_file(dir: &Path, id: &str) -> Option<std::fs::File> {
+    fresh_file(&setup_output_path(dir, id))
+}
+
+fn fresh_file(p: &Path) -> Option<std::fs::File> {
     std::fs::create_dir_all(p.parent()?).ok()?;
-    std::fs::File::create(&p).ok()
+    std::fs::File::create(p).ok()
+}
+
+/// A failed setup's Open Full Log: everything its setup step printed, in the PC's text viewer.
+#[tauri::command(async)]
+fn open_setup_log(app: AppHandle, st: State<'_, App>, id: String) -> Res<()> {
+    let p = setup_output_path(&st.dir, &id);
+    if !p.is_file() {
+        return Err(Error::Msg("There's no setup log for it yet.".into()));
+    }
+    open_thing(&app, &p.to_string_lossy(), false)
 }
 
 #[derive(Serialize)]
@@ -6970,6 +8278,18 @@ fn show_screenshot(app: AppHandle, path: String) -> Res<()> {
 #[tauri::command(async)]
 fn controllers() -> Vec<pads::Pad> {
     pads::connected()
+}
+
+/// The window must leave controllers to the launcher (see pads::window_stays_off).
+#[tauri::command(async)]
+fn pads_window_off() -> bool {
+    pads::window_stays_off()
+}
+
+/// The right stick, for Big Picture's box tilt.
+#[tauri::command(async)]
+fn pad_right_stick() -> [f32; 2] {
+    pads::right_stick()
 }
 
 /// Keep these pictures on disk, so pages show at once and work offline.
@@ -7056,9 +8376,16 @@ pub(crate) fn not_a_program(p: &Path) -> Option<&'static str> {
 
 #[tauri::command(async)]
 fn set_exe(st: State<'_, App>, id: String, path: String) -> Res<Installed> {
+    set_program(&st, &id, &path)
+}
+
+/// Set Game Executable: the program Play starts from now on, the player's pick. One outside the
+/// game's folder is kept as it is (absolute): what an installer the player ran themselves put
+/// somewhere else.
+fn set_program(st: &App, id: &str, path: &str) -> Res<Installed> {
     let mut l = st.lib.lock().unwrap();
-    let g = l.installed.get_mut(&id).ok_or_else(|| Error::Msg("It isn't installed.".into()))?;
-    let p = install::program_choice(Path::new(&path), assets::os_now()).ok_or_else(|| Error::Msg(if assets::os_now() == "macos" && macos::is_bundle(Path::new(&path)) {
+    let g = l.installed.get_mut(id).ok_or_else(|| Error::Msg("It isn't installed.".into()))?;
+    let p = install::program_choice(Path::new(path), assets::os_now()).ok_or_else(|| Error::Msg(if assets::os_now() == "macos" && macos::is_bundle(Path::new(path)) {
         "That app has no runnable program for this Mac. Choose an Apple Silicon or universal Mac app.".into()
     } else {
         "That file doesn't exist.".into()
@@ -7069,28 +8396,9 @@ fn set_exe(st: State<'_, App>, id: String, path: String) -> Res<Installed> {
     if !p.starts_with(&g.path) && install::system_program(&p) {
         return Err(Error::Msg("That's a program from Windows or another app, not this game's. Choose the game's own program.".into()));
     }
-    let outside = !p.starts_with(&g.path);
-    // The release's own file when that file is its installer (one Setup.exe and nothing else): it
-    // runs as the game's setup, which finds the game it installs, rather than as the game.
-    let is_download = p.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case(&g.asset)).unwrap_or(false);
-    if !outside && is_download && install::looks_like_setup(&p) {
-        g.setup = p.strip_prefix(&g.path).ok().map(Path::to_path_buf);
-        g.setup_done = false;
-        g.exe = None;
-        g.exe_rules = install::EXE_RULES;
-        let out = g.clone();
-        drop(l);
-        st.save();
-        trail::note(format!("{id}: its download is its installer, so it runs as the setup"));
-        return Ok(out);
-    }
     g.exe = Some(p.strip_prefix(&g.path).map(Path::to_path_buf).unwrap_or(p));
     // The player's pick: the launcher never picks again over it.
     g.exe_rules = u8::MAX;
-    // A program somewhere else: the game its own installer put there, so its setup is done.
-    if outside {
-        g.setup_done = true;
-    }
     let out = g.clone();
     drop(l);
     st.save();
@@ -7113,7 +8421,7 @@ fn forget_program(st: State<'_, App>, id: String) -> Res<Installed> {
     st.save();
     // The same pick Play makes when the launcher's rules change, made now so the game's page
     // shows the program again straight away.
-    let _ = own_setup::pending(&st, &id, &g);
+    repick::look_again(&st, &id, &g);
     trail::note(format!("{id}: the program the player picked is let go; the launcher starts it its own way again"));
     st.lib.lock().unwrap().installed.get(&id).cloned().ok_or_else(|| Error::Msg("It isn't installed.".into()))
 }
@@ -7126,10 +8434,14 @@ fn open_folder(app: AppHandle, st: State<'_, App>, id: Option<String>, path: Opt
         let l = st.lib.lock().unwrap();
         match (id, path) {
             (Some(id), _) => l.installed.get(&id).map(|g| g.path.clone()).ok_or_else(|| Error::Msg("It isn't installed.".into()))?,
-            // Only folders the launcher knows about: libraries and ROM folders.
+            // Only folders the launcher knows about: libraries, their kept downloads and ROM folders.
             (None, Some(p)) => {
                 let p = PathBuf::from(p);
+                let named_downloads = p.file_name() == Some(std::ffi::OsStr::new(".downloads"));
+                let in_library = p.parent().is_some_and(|lib| l.settings.all_libraries().iter().any(|x| x == lib));
+                let kept_downloads = named_downloads && in_library;
                 let known = l.settings.all_libraries().contains(&p)
+                    || kept_downloads
                     || l.settings.rom_dirs.contains(&p)
                     || l.roms.iter().any(|r| r.path == p || r.path.parent() == Some(p.as_path()))
                     || p == st.dir
@@ -7179,12 +8491,91 @@ fn back_online(app: &AppHandle) {
 /// The list for the window. Without `force`, the copy on disk comes back at once (the window never
 /// waits on the network for it) and, when it's more than six hours old, a new one is asked for in
 /// the background and sent as "catalog-fresh". `force`: the player pressed Refresh.
+/// Games set up with an older profile of ours that the catalog no longer keeps become the player's
+/// own, once each (one_road.rs). Only an entry that says the profile is ours counts, so a catalog
+/// from before `launcher_from` moves nothing.
+fn move_to_one_road(st: &App, cat: &Value) {
+    let mut changed = false;
+    // While the catalog is at an install's own release, its copies of that release's file (and of
+    // our profile pinned to it) are kept with the install, for when a newer release is out.
+    {
+        let mut l = st.lib.lock().unwrap();
+        for g in l.installed.values_mut() {
+            let Some(entry) = catalog::app(cat, &g.id) else { continue };
+            if let Some((release, ours)) = profile::copies_to_keep(g, entry) {
+                g.release_file = release;
+                g.ours_file = ours;
+                changed = true;
+            }
+        }
+    }
+    let ids: Vec<String> = {
+        let l = st.lib.lock().unwrap();
+        l.installed.values().filter(|g| g.one_road.is_empty() && !g.local && !g.player_sets_up()).map(|g| g.id.clone()).collect()
+    };
+    for id in ids {
+        let Some(entry) = catalog::app(cat, &id).filter(|e| one_road::ours_to_move(e)) else { continue };
+        let Some(planned) = st.lib.lock().unwrap().installed.get(&id).cloned() else { continue };
+        let Some(outcome) = one_road_outcome(&planned, entry) else { continue };
+        let mut l = st.lib.lock().unwrap();
+        let Some(g) = l.installed.get_mut(&id) else { continue };
+        // An install, update or move landed while it was planned: next time, from what's there then.
+        if !same_install(g, &planned) {
+            continue;
+        }
+        match outcome {
+            Ok(m) => {
+                if let Some(exe) = m.exe {
+                    g.exe = Some(exe);
+                }
+                g.args = m.args;
+                if m.save_place.is_some() {
+                    g.save_place = m.save_place;
+                }
+                g.mode = library::SetupMode::Own;
+                g.boot_hash.clear();
+                g.one_road = "moved".into();
+                trail::note(format!("One road {id}: moved to Set Up by You"));
+            }
+            Err(why) => {
+                trail::note(format!("One road {id}: left as it was ({why})"));
+                g.one_road = format!("again: {why}");
+            }
+        }
+        changed = true;
+    }
+    if changed {
+        st.save();
+    }
+}
+
+/// One game's move to one road, or None when it can't be looked at right now: its folder's drive
+/// is out, or the copy the player picked is on a drive that's out. It's tried again on the next
+/// catalog load, never kept as a reason to set it up again.
+fn one_road_outcome(g: &Installed, entry: &Value) -> Option<Result<one_road::Moved, String>> {
+    if !g.path.is_dir() {
+        return None;
+    }
+    // Nothing of ours to move: the installed release has the project's own file.
+    let p = profile::find_for(g, entry).filter(|p| matches!(p.origin, profile::Origin::Store | profile::Origin::Boot))?;
+    if p.main_input().and_then(|m| g.setup_inputs.get(&m.id)).is_some_and(|c| !c.exists()) {
+        return None;
+    }
+    let copy = inputs::main_path(&p, g);
+    Some(one_road::plan(g, &p, copy.as_deref(), is_windows_build(g)))
+}
+
+/// The record a move was planned from is still the one there (as keep_tag checks).
+fn same_install(now: &Installed, planned: &Installed) -> bool {
+    now.tag == planned.tag && now.path == planned.path && now.args == planned.args && now.exe == planned.exe
+}
+
 #[tauri::command]
 async fn get_catalog(app: AppHandle, st: State<'_, App>, force: bool) -> Res<catalog::Fetched> {
     if !force {
         if let Some((mut f, stale)) = catalog::catalog_now(&st.dir) {
             merged_mine(&app, &st, &mut f.data);
-            refresh_repo_profiles(&app, &st, &f.data, false);
+            move_to_one_road(&st, &f.data);
             if stale {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
@@ -7204,35 +8595,18 @@ async fn get_catalog(app: AppHandle, st: State<'_, App>, force: bool) -> Res<cat
     // not (one question, and the player's own doing).
     let mut f = if force { net::now(catalog::catalog(&st.http, &st.dir, true)).await? } else { catalog::catalog(&st.http, &st.dir, false).await? };
     merged_mine(&app, &st, &mut f.data);
-    refresh_repo_profiles(&app, &st, &f.data, force);
+    move_to_one_road(&st, &f.data);
     if !f.offline {
         note_new_apps(&app, &st, &f.data);
     }
     Ok(f)
 }
 
-/// Forgejo projects' own recomplauncher.json, read in the background when it isn't on disk yet or
-/// is old (`force`: the player pressed Refresh). The window hears when one came or changed
-/// ("profiles-fresh"), so Easy Setup shows for it.
-fn refresh_repo_profiles(app: &AppHandle, st: &App, cat: &Value, force: bool) {
-    let due = catalog::repo_profiles_due(&st.dir, cat, force);
-    if due.is_empty() {
-        return;
-    }
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let st = app.state::<App>();
-        let mut changed = false;
-        for repo in due {
-            if catalog::repo_profile(&st.http, &st.dir, &repo, true).await {
-                trail::note(format!("Setup file for {repo} read from its project"));
-                changed = true;
-            }
-        }
-        if changed {
-            let _ = app.emit("profiles-fresh", ());
-        }
-    });
+/// PC Discovery on a phone: the PC list (catalog::pc_list), which the phone layout shows beside its
+/// own games when the player switched it on.
+#[tauri::command]
+async fn pc_list(st: State<'_, App>, force: bool) -> Res<Value> {
+    Ok(catalog::pc_list(&st.http, &st.dir, force).await?.data)
 }
 
 /// merge_mine, with the list sent to the window without the entries moved over, and the window
@@ -7311,22 +8685,13 @@ async fn check_updates_for(st: &App, force: bool) -> Res<HashMap<String, String>
         let Ok(rels) = serde_json::from_value::<Vec<Release>>(f.data) else { continue };
         // Added from the player's own folder without a version: the release out when its program
         // was made is the one they have, so an update isn't offered for the version they're on.
+        // One with a tag spelled differently from its release (1.0.0 for v1.0.0, from another
+        // launcher): saved as the release spells it, so every place that compares tags after
+        // this, in the launcher and its window, sees the release it's on.
         let mut g = g;
-        if g.tag.is_empty() {
-            if let Some(tag) = version_from_files(&g, &rels) {
-                if let Some(x) = st.lib.lock().unwrap().installed.get_mut(&g.id).filter(|x| !x.local && x.repo == g.repo && x.path == g.path) {
-                    x.tag = tag.clone();
-                }
-                st.save();
-                g.tag = tag;
-            }
-        }
-        // The waiting installer ran outside the launcher (the player built the new version
-        // themselves): its version is the one they have now.
-        if !g.installer_tag.is_empty() && installer::built_since_staged(&g) {
-            if let Some(done) = installer::finished_outside(&st, &g.id) {
-                g = done;
-            }
+        let found = if g.tag.is_empty() { version_from_files(&g, &rels) } else { exact_tag(&rels, &g.tag) };
+        if let Some(tag) = found {
+            keep_tag(st, &mut g, tag);
         }
         if let Some(tag) = offered_update(&g, entry, &rels) {
             out.insert(g.id.clone(), tag);
@@ -7346,6 +8711,17 @@ async fn check_updates_for(st: &App, force: bool) -> Res<HashMap<String, String>
     Ok(out)
 }
 
+/// The system whose build an installed game plays: Windows for a game played through Proton.
+fn build_os(g: &Installed) -> &'static str {
+    if g.proton { "windows" } else { assets::os_now() }
+}
+
+/// The release the store checked for the build a game plays (`build_os`): the one the badge offers
+/// and the Updates tab marks as checked.
+fn checked_tag(g: &Installed, entry: Option<&Value>) -> Option<String> {
+    entry.and_then(|e| catalog_tag_for(e, build_os(g)))
+}
+
 /// The one rule for whether a game has an update, used by the Library's badge, Settings > Check and
 /// the Updates tab alike: the release the store has checked (the list's "tag") when it's newer than
 /// the installed one and has a build for this system (Windows for a game played through Proton).
@@ -7354,19 +8730,10 @@ fn offered_update(g: &Installed, entry: Option<&Value>, rels: &[Release]) -> Opt
     if g.pinned {
         return None;
     }
-    // An update whose installer is downloaded and waiting for Set Up is the version on offer
-    // already: the button is Set Up, not the same update again.
-    let waiting;
-    let g = if g.installer_tag.is_empty() {
-        g
-    } else {
-        waiting = Installed { tag: g.installer_tag.clone(), ..g.clone() };
-        &waiting
-    };
-    let os_g = if g.proton { "windows" } else { assets::os_now() };
+    let os_g = build_os(g);
     let pattern = entry.and_then(|e| e.get("assets")).and_then(|a| a.get(os_g)).and_then(Value::as_str);
     let builds = |r: &Release| assets::pick(&r.assets, os_g, assets::arch_now(), pattern).is_some();
-    if let Some(t) = entry.and_then(catalog_tag) {
+    if let Some(t) = checked_tag(g, entry) {
         let at = |tag: &str| rels.iter().position(|r| same_tag(&r.tag_name, tag));
         if let Some(i) = at(&t) {
             let r = &rels[i];
@@ -7374,9 +8741,9 @@ fn offered_update(g: &Installed, entry: Option<&Value>, rels: &[Release]) -> Opt
             return (!same_tag(&r.tag_name, &g.tag) && newer && builds(r)).then(|| r.tag_name.clone());
         }
     }
-    let r = catalog::latest_for(rels, &g.tag)?;
+    let r = catalog::update_for(rels, &g.tag, builds)?;
     let known = rels.iter().any(|x| same_tag(&x.tag_name, &g.tag));
-    (r.tag_name != g.tag && (known || newer_than_gone(r, g)) && builds(r)).then(|| r.tag_name.clone())
+    (!same_tag(&r.tag_name, &g.tag) && (known || newer_than_gone(r, g))).then(|| r.tag_name.clone())
 }
 
 /// Whether `r` is newer than the installed release when that one isn't in the list anymore (a
@@ -7432,10 +8799,35 @@ async fn update_info(st: State<'_, App>, id: String) -> Res<Value> {
         None => catalog::releases(&st.http, &st.dir, &repo, false).await?,
     };
     let rels: Vec<Release> = serde_json::from_value(f.data).unwrap_or_default();
-    let os_g = if g.proton { "windows" } else { assets::os_now() };
+    let os_g = build_os(&g);
     let pattern = entry.and_then(|e| e.get("assets")).and_then(|a| a.get(os_g)).and_then(Value::as_str);
     let builds: Vec<&str> = rels.iter().filter(|r| assets::pick(&r.assets, os_g, assets::arch_now(), pattern).is_some()).map(|r| r.tag_name.as_str()).collect();
-    Ok(json!({ "offered": offered_update(&g, entry, &rels), "checked": entry.and_then(catalog_tag), "builds": builds }))
+    Ok(json!({ "offered": offered_update(&g, entry, &rels), "checked": checked_tag(&g, entry), "builds": builds }))
+}
+
+/// Saves the release a game is on as `tag`, unless it was moved or changed since `g` was read.
+fn keep_tag(st: &App, g: &mut Installed, tag: String) {
+    let old = g.tag.clone();
+    if let Some(x) = st.lib.lock().unwrap().installed.get_mut(&g.id).filter(|x| !x.local && x.repo == g.repo && x.path == g.path) {
+        retag(x, &old, &tag);
+    }
+    st.save();
+    retag(g, &old, &tag);
+}
+
+/// A game's tag spelled as `new`, with every other field that names the same release (the release
+/// its setup finished on, each game's own, the one before): left as `old`,
+/// an Easy Setup game would read as a new release and build again for nothing.
+fn retag(g: &mut Installed, old: &str, new: &str) {
+    let fix = |t: &mut String| {
+        if same_tag(t, old) {
+            *t = new.to_string();
+        }
+    };
+    g.tag = new.to_string();
+    fix(&mut g.set_up);
+    fix(&mut g.prev_tag);
+    g.games.values_mut().for_each(|p| fix(&mut p.set_up));
 }
 
 /// Which release a game added from the player's folder is: the newest one published by the day its
@@ -7525,29 +8917,40 @@ fn leftover_helper(name: &str) -> bool {
 
 /// A program from this folder (or deeper) is running, other than RecompLauncher itself. Only for a
 /// game's own folder: a drive or a folder near the top is too broad to tell anything.
-fn still_running_in(dir: &Path) -> bool {
+pub(crate) fn still_running_in(dir: &Path) -> bool {
+    program_running_in(dir).is_some()
+}
+
+/// The file name of a program running from this folder (or deeper), as `still_running_in` finds
+/// it: so a message can say what to close, when it isn't the game itself (a mod tool, say).
+pub(crate) fn program_running_in(dir: &Path) -> Option<String> {
     if dir.components().count() < 3 {
-        return false;
+        return None;
     }
     let me = std::process::id();
     #[cfg(windows)]
     {
         let d = dir.to_string_lossy().trim_end_matches('\\').to_lowercase() + "\\";
-        return win::processes().into_iter().any(|(pid, name)| pid != me && pid != 0 && !leftover_helper(&name) && win::process_file(pid).map(|f| f.to_string_lossy().to_lowercase().starts_with(&d)).unwrap_or(false));
+        let inside = |pid: u32| win::process_file(pid).map(|f| f.to_string_lossy().to_lowercase().starts_with(&d)).unwrap_or(false);
+        return win::processes().into_iter().find(|(pid, name)| *pid != me && *pid != 0 && !leftover_helper(name) && inside(*pid)).map(|(_, name)| name);
     }
     #[cfg(target_os = "linux")]
     {
-        let Ok(rd) = std::fs::read_dir("/proc") else { return false };
-        return rd
-            .flatten()
-            .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()))
-            .filter(|&p| p != me)
-            .any(|p| std::fs::read_link(format!("/proc/{p}/exe")).map(|f| f.starts_with(dir) && !leftover_helper(&f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())).unwrap_or(false));
+        let rd = std::fs::read_dir("/proc").ok()?;
+        let pids = rd.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<u32>().ok())).filter(|&p| p != me);
+        for p in pids {
+            let Ok(exe) = std::fs::read_link(format!("/proc/{p}/exe")) else { continue };
+            let name = exe.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            if exe.starts_with(dir) && !leftover_helper(&name) {
+                return Some(name);
+            }
+        }
+        return None;
     }
     #[allow(unreachable_code)]
     {
         let _ = me;
-        false
+        None
     }
 }
 
@@ -7645,23 +9048,63 @@ fn launcher_platform_entry(v: &Value, os: &str, arch: &str) -> Option<Value> {
             }
             Some(out)
         }
+        // Android's APK, when one is published: the player downloads it and Android installs it over
+        // this one (the launcher can't replace its own app).
+        "android" => {
+            let apk = v.get("android")?;
+            if str_of(apk, "url").is_empty() {
+                return None;
+            }
+            let mut out = v.clone();
+            for key in ["linux", "macos", "android", "url", "sha256", "min", "size"] {
+                out.as_object_mut()?.remove(key);
+            }
+            for key in ["version", "url", "sha256", "notes", "min", "size"] {
+                if let Some(value) = apk.get(key) {
+                    out[key] = value.clone();
+                }
+            }
+            Some(out)
+        }
         _ => None,
     }
 }
 
-/// 0.5.0-beta.1 < 0.5.0-beta.2 < 0.5.0 < 0.5.1: a beta comes before its release.
-fn version_key(s: &str) -> (u64, u64, u64, u64, u64, u64) {
+/// How far along a pre-release's label is: an rc.1 is past a beta.5 whatever their numbers.
+/// A label we don't know sits with beta, so it's never taken for older than an alpha or newer
+/// than an rc.
+fn prerelease_stage(label: &str) -> u64 {
+    let label = label.to_ascii_lowercase();
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|p| label.starts_with(p));
+    if starts(&["dev", "nightly", "snapshot"]) {
+        return 0;
+    }
+    if starts(&["alpha"]) {
+        return 1;
+    }
+    // Before "pre": "preview" starts with it.
+    if starts(&["beta", "preview"]) {
+        return 2;
+    }
+    if starts(&["rc", "pre"]) {
+        return 3;
+    }
+    2
+}
+
+/// 0.5.0-beta.1 < 0.5.0-beta.2 < 0.5.0-rc.1 < 0.5.0 < 0.5.1: a pre-release comes before its release.
+fn version_key(s: &str) -> (u64, u64, u64, u64, u64, u64, u64, u64) {
     let s = s.trim().trim_start_matches(['v', 'V']);
     let (core, pre) = s.split_once('-').unwrap_or((s, ""));
     // Each part's leading digits ("10a" is 10).
     let mut n = core.split('.').map(|p| p.trim().chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u64>().unwrap_or(0));
-    let (a, b, c) = (n.next().unwrap_or(0), n.next().unwrap_or(0), n.next().unwrap_or(0));
+    let (a, b, c, d) = (n.next().unwrap_or(0), n.next().unwrap_or(0), n.next().unwrap_or(0), n.next().unwrap_or(0));
     if pre.is_empty() {
-        return (a, b, c, 1, 0, 0);
+        return (a, b, c, d, 1, 0, 0, 0);
     }
     // beta.3.1: 3, then 1.
     let mut nums = pre.split(|ch: char| !ch.is_ascii_digit()).filter(|p| !p.is_empty()).map(|p| p.parse::<u64>().unwrap_or(0));
-    (a, b, c, 0, nums.next().unwrap_or(0), nums.next().unwrap_or(0))
+    (a, b, c, d, 0, prerelease_stage(pre), nums.next().unwrap_or(0), nums.next().unwrap_or(0))
 }
 
 /// A game's releases that have a version for this PC, newest first: for going back to an older
@@ -7769,22 +9212,28 @@ async fn news_for(st: &App) -> Res<Vec<News>> {
             if when.map(|w| w < cutoff).unwrap_or(true) {
                 continue;
             }
-            let notes: String = r.body.clone().unwrap_or_default().chars().take(1200).collect();
-            out.push(News {
-                id: g.id.clone(),
-                name: g.name.clone(),
-                tag: r.tag_name.clone(),
-                title: r.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| r.tag_name.clone()),
-                date,
-                notes,
-                url: r.html_url.clone().unwrap_or_default(),
-                have: r.tag_name == g.tag,
-            });
+            out.push(news_item(&g, r));
         }
     }
     out.sort_by(|a, b| b.date.cmp(&a.date));
     out.truncate(10);
     Ok(out)
+}
+
+/// A release of an installed game, as news.
+fn news_item(g: &Installed, r: &Release) -> News {
+    let notes: String = r.body.clone().unwrap_or_default().chars().take(1200).collect();
+    News {
+        id: g.id.clone(),
+        name: g.name.clone(),
+        tag: r.tag_name.clone(),
+        title: r.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| r.tag_name.clone()),
+        date: r.published_at.clone().unwrap_or_default(),
+        notes,
+        url: r.html_url.clone().unwrap_or_default(),
+        // The installed tag can lack the release's "v" (imported from another launcher).
+        have: same_tag(&r.tag_name, &g.tag),
+    }
 }
 
 /// About the original game, from Wikipedia.
@@ -8144,6 +9593,24 @@ async fn send_report(st: State<'_, App>, id: String, message: String, log: Optio
 #[tauri::command(async)]
 fn game_programs(st: State<'_, App>, id: String) -> Res<Vec<String>> {
     let g = st.lib.lock().unwrap().installed.get(&id).cloned().ok_or_else(|| Error::Msg("It isn't installed.".into()))?;
+    Ok(programs_in(&g))
+}
+
+/// Start With, in the game's "…" menu and Big Picture's Options sheet: the program Play starts by
+/// the game's recomplauncher.json, and the one the player picked; a game without one offers every
+/// program in its folder, as before (#464).
+#[tauri::command(async)]
+fn start_with_programs(st: State<'_, App>, id: String) -> Res<Vec<String>> {
+    let g = st.lib.lock().unwrap().installed.get(&id).cloned().ok_or_else(|| Error::Msg("It isn't installed.".into()))?;
+    // Only a program the player picked in the game's settings (as picked_program reads it), not the
+    // one the launcher found for itself: that can be the bare game a start script wraps.
+    let picked = g.exe.as_ref().filter(|_| g.exe_rules == u8::MAX).map(|e| if e.is_absolute() { e.clone() } else { g.path.join(e) });
+    let named = profile_of(&st, &id, &g).and_then(|p| p.start_with(&g.path, picked.as_deref()));
+    Ok(named.unwrap_or_else(|| programs_in(&g)))
+}
+
+/// Every program in a game's folder, three folders down at most, relative to it.
+fn programs_in(g: &Installed) -> Vec<String> {
     let os = if g.proton { "windows" } else { assets::os_now() };
     let mut out = vec![];
     let mut stack = vec![(g.path.clone(), 0usize)];
@@ -8171,11 +9638,11 @@ fn game_programs(st: State<'_, App>, id: String) -> Res<Vec<String>> {
                 }
             }
             if out.len() >= 60 {
-                return Ok(out);
+                return out;
             }
         }
     }
-    Ok(out)
+    out
 }
 
 /// The folder with the game's files, from the one the player picked: that folder, or the one
@@ -8212,20 +9679,43 @@ fn game_root(dir: String, need: Vec<String>) -> Option<String> {
     None
 }
 
-/// Starts one of a game's own programs (its setup, say), from inside its folder only.
-#[tauri::command(async)]
-fn run_program(st: State<'_, App>, id: String, rel: String) -> Res<()> {
-    let g = st.lib.lock().unwrap().installed.get(&id).cloned().ok_or_else(|| Error::Msg("It isn't installed.".into()))?;
-    let rel = PathBuf::from(&rel);
-    if rel.is_absolute() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-        return Err(Error::Msg("That isn't in the game's folder.".into()));
+/// The PC, the installed games and a few settings, as launcher-and-pc.txt: in a report with
+/// "Include my PC and launcher info" on, and in the logs zip.
+pub(crate) fn launcher_and_pc(st: &App, pc: &usage::PcInfo) -> String {
+    // Linux: how the window is drawn (Settings → Appearance → Graphics Mode).
+    let drawing = if cfg!(target_os = "linux") {
+        let mode = st.lib.lock().unwrap().settings.linux_graphics.clone();
+        let on = |k: &str| std::env::var_os(k).is_some_and(|v| v == "1");
+        format!(
+            "Graphics mode: {}{}{}\n",
+            if mode.is_empty() { "auto" } else { &mode },
+            if on("WEBKIT_DISABLE_DMABUF_RENDERER") { ", DMABUF off" } else { "" },
+            if on("WEBKIT_DISABLE_COMPOSITING_MODE") { ", compositing off" } else { "" }
+        )
+    } else {
+        String::new()
+    };
+    let mut txt = format!(
+        "RecompLauncher {}\nSystem: {} ({})\nWindows/OS: {}\nCPU: {} ({} threads)\nRAM: {} GB\nGPU: {} {}\nSteam Deck: {}\n{drawing}\nInstalled games:\n",
+        env!("CARGO_PKG_VERSION"), assets::os_now(), assets::arch_now(), pc.osver, pc.cpu, pc.cores, pc.ram_gb, pc.gpu, pc.gpu_driver, shortcuts::is_steam_deck()
+    );
+    {
+        let lib = st.lib.lock().unwrap();
+        for (id, g) in lib.installed.iter().take(80) {
+            txt.push_str(&format!("- {id} {}{}\n", g.tag, if g.local { " (local build)" } else { "" }));
+        }
+        if lib.installed.is_empty() {
+            txt.push_str("(none)\n");
+        }
+        let s = &lib.settings;
+        txt.push_str(&format!("\nSettings: big picture at start {}, updates check {}, backups before updates {}, keep downloads {}\n", s.start_in_tv, s.check_updates, s.backup_before_update, s.keep_downloads));
     }
-    let p = g.path.join(&rel);
-    if !p.is_file() || !install::is_program(&p, assets::os_now()) {
-        return Err(Error::Msg("That program isn't there.".into()));
+    if let Ok(h) = std::fs::read_to_string(st.dir.join("downloads.json")) {
+        let tail: String = h.chars().rev().take(6000).collect::<Vec<_>>().into_iter().rev().collect();
+        txt.push_str("\nRecent downloads (end of downloads.json):\n");
+        txt.push_str(&tail);
     }
-    own_setup::spawn(&p).map_err(|e| if is_blocked(&e) { defender_msg(e, "the setup") } else { Error::Msg(format!("Couldn't start it: {e}")) })?;
-    Ok(())
+    txt
 }
 
 /// Beta feedback from Settings > Beta: what it's about, what kind of note it is, how the beta is
@@ -8280,41 +9770,8 @@ async fn beta_feedback(st: State<'_, App>, kind: String, area: String, mood: Opt
     if attach {
         let dir = st.dir.clone();
         let pc = tokio::task::spawn_blocking(move || usage::pc_info(&dir)).await.unwrap_or_default();
-        // Linux: how the window is drawn (Settings → Appearance → Graphics Mode).
-        let drawing = if cfg!(target_os = "linux") {
-            let mode = st.lib.lock().unwrap().settings.linux_graphics.clone();
-            let on = |k: &str| std::env::var_os(k).is_some_and(|v| v == "1");
-            format!(
-                "Graphics mode: {}{}{}\n",
-                if mode.is_empty() { "auto" } else { &mode },
-                if on("WEBKIT_DISABLE_DMABUF_RENDERER") { ", DMABUF off" } else { "" },
-                if on("WEBKIT_DISABLE_COMPOSITING_MODE") { ", compositing off" } else { "" }
-            )
-        } else {
-            String::new()
-        };
-        let mut txt = format!(
-            "RecompLauncher {}\nSystem: {} ({})\nWindows/OS: {}\nCPU: {} ({} threads)\nRAM: {} GB\nGPU: {} {}\nSteam Deck: {}\n{drawing}\nInstalled games:\n",
-            env!("CARGO_PKG_VERSION"), assets::os_now(), assets::arch_now(), pc.osver, pc.cpu, pc.cores, pc.ram_gb, pc.gpu, pc.gpu_driver, shortcuts::is_steam_deck()
-        );
-        {
-            let lib = st.lib.lock().unwrap();
-            for (id, g) in lib.installed.iter().take(80) {
-                txt.push_str(&format!("- {id} {}{}\n", g.tag, if g.local { " (local build)" } else { "" }));
-            }
-            if lib.installed.is_empty() {
-                txt.push_str("(none)\n");
-            }
-            let s = &lib.settings;
-            txt.push_str(&format!("\nSettings: big picture at start {}, updates check {}, backups before updates {}, keep downloads {}\n", s.start_in_tv, s.check_updates, s.backup_before_update, s.keep_downloads));
-        }
-        if let Ok(h) = std::fs::read_to_string(st.dir.join("downloads.json")) {
-            let tail: String = h.chars().rev().take(6000).collect::<Vec<_>>().into_iter().rev().collect();
-            txt.push_str("\nRecent downloads (end of downloads.json):\n");
-            txt.push_str(&tail);
-        }
         form.push(("name[]".into(), "launcher-and-pc.txt".into()));
-        form.push(("text[]".into(), txt));
+        form.push(("text[]".into(), launcher_and_pc(&st, &pc)));
         if let Some(t) = game.as_ref().map(|g| trail::tail_for(&g.id, 24_000)).unwrap_or_else(|| trail::tail(24_000)) {
             form.push(("name[]".into(), "launcher-trail.txt".into()));
             form.push(("text[]".into(), t));
@@ -8361,11 +9818,16 @@ pub(crate) fn trusted_update_url(raw: &str, base: &str) -> bool {
     ["https://github.com", net::SITE, base].into_iter().any(under)
 }
 
+/// What `update_launcher` answers when it handed the download to the browser instead of installing
+/// it: the update window closes and says so. A real install answers nothing, because the launcher
+/// is quitting and the window stays busy until it's gone.
+const UPDATE_OPENED: &str = "opened";
+
 /// Download the newer launcher, check it, and start it: the installer on Windows, the AppImage in
 /// place of this one on Linux, the .app from the disk image in place of this one on a Mac. Anything
 /// else opens the download page.
 #[tauri::command]
-async fn update_launcher(app: AppHandle, st: State<'_, App>, big_picture: Option<bool>) -> Res<()> {
+async fn update_launcher(app: AppHandle, st: State<'_, App>, big_picture: Option<bool>) -> Res<Option<&'static str>> {
     let result = update_launcher_inner(&app, &st, big_picture).await;
     if result.is_err() {
         let _ = app.emit("self-update", json!({"failed": true}));
@@ -8373,7 +9835,7 @@ async fn update_launcher(app: AppHandle, st: State<'_, App>, big_picture: Option
     result
 }
 
-async fn update_launcher_inner(app: &AppHandle, st: &App, _big_picture: Option<bool>) -> Res<()> {
+async fn update_launcher_inner(app: &AppHandle, st: &App, _big_picture: Option<bool>) -> Res<Option<&'static str>> {
     if flatpak::sandboxed() {
         return Err(Error::Msg("RecompLauncher updates through Flatpak. Update it from your software center, or run: flatpak update".into()));
     }
@@ -8388,7 +9850,8 @@ async fn update_launcher_inner(app: &AppHandle, st: &App, _big_picture: Option<b
     if let Some(target) = std::env::var_os("APPIMAGE") {
         // An AppImage reports missing/invalid metadata in the launcher and can be retried there.
         // A missing image on disk is an error too, not a reason to open a browser.
-        return appimage_update::update(app, st, Path::new(&target), &v, _big_picture.unwrap_or_else(|| BIG_PICTURE.load(Ordering::Relaxed))).await;
+        let big_picture = _big_picture.unwrap_or_else(|| BIG_PICTURE.load(Ordering::Relaxed));
+        return appimage_update::update(app, st, Path::new(&target), &v, big_picture).await.map(|()| None);
     }
     let file_url = str_of(&v, "url").to_string();
     let ok_host = trusted_update_url(&file_url, &catalog::base());
@@ -8396,12 +9859,10 @@ async fn update_launcher_inner(app: &AppHandle, st: &App, _big_picture: Option<b
     // the folder it's in. Otherwise (run from the disk image, or from a folder only an administrator
     // can change) the player gets the disk image to drag in themselves.
     let mac_app = if cfg!(target_os = "macos") { mac_update::running_bundle().filter(|b| mac_update::can_replace(b)) } else { None };
-    let mac_dmg = file_url.to_ascii_lowercase().ends_with(".dmg");
-    if cfg!(target_os = "macos") && (mac_app.is_none() || !mac_dmg) {
-        return open_thing(&app, if ok_host { &file_url } else { &page }, true);
-    }
-    if !(cfg!(windows) || mac_app.is_some()) || file_url.is_empty() || !ok_host {
-        return open_thing(&app, &page, true);
+    let os = if cfg!(target_os = "macos") { "macos" } else if cfg!(windows) { "windows" } else { "linux" };
+    if let Some(link) = update_handoff(os, mac_app.is_some(), &file_url, ok_host, &page) {
+        open_thing(&app, link, true)?;
+        return Ok(Some(UPDATE_OPENED));
     }
     let mut r = update_download::response(&st.http, &file_url).await?;
     if !r.status().is_success() {
@@ -8453,7 +9914,7 @@ async fn update_launcher_inner(app: &AppHandle, st: &App, _big_picture: Option<b
         if !reopen_after_update(&app) {
             mac_update::forget_old(&bundle);
             app.exit(0);
-            return Ok(());
+            return Ok(None);
         }
         // Noted, so that if the new version fails to start and this one is put back, its next
         // start tells the player (see update_check_last). No installer to run again on a Mac.
@@ -8464,7 +9925,7 @@ async fn update_launcher_inner(app: &AppHandle, st: &App, _big_picture: Option<b
             return Err(Error::Msg(format!("The new version is in place, but it didn't start: {e}. Open RecompLauncher again.")));
         }
         app.exit(0);
-        return Ok(());
+        return Ok(None);
     }
     let file = std::env::temp_dir().join(format!("RecompLauncher-{}-setup.exe", str_of(&v, "version").trim_start_matches('v')));
     std::fs::write(&file, &bytes)?;
@@ -8477,7 +9938,7 @@ async fn update_launcher_inner(app: &AppHandle, st: &App, _big_picture: Option<b
     // Quit during that moment: the launcher is on its way out, so nothing starts behind the
     // player's back, and the next start doesn't take the update for one that failed.
     if update_launch::quitting() {
-        return Ok(());
+        return Ok(None);
     }
     // Noted, so the next start can tell whether it went in (see update_check_last).
     let _ = std::fs::write(st.dir.join("update-pending.json"), json!({"to": str_of(&v, "version").trim_start_matches('v'), "from": env!("CARGO_PKG_VERSION"), "at": now(), "installer": file, "url": file_url, "sha256": want}).to_string());
@@ -8487,7 +9948,23 @@ async fn update_launcher_inner(app: &AppHandle, st: &App, _big_picture: Option<b
         .spawn()
         .map_err(|e| if is_blocked(&e) { defender_msg(e, "the installer") } else { Error::Msg(format!("Couldn't start the installer: {e}")) })?;
     app.exit(0);
-    Ok(())
+    Ok(None)
+}
+
+/// The link the browser gets when this install can't take the update in place, or None when it
+/// downloads and installs it itself. A Mac replaces itself only from a disk image into a folder this
+/// account can change (`mac_replaceable`); otherwise it gets the disk image to drag in, or the
+/// download page when the link isn't one of ours. Windows needs a trusted link. Anything else on
+/// Linux (an AppImage is handled before this) is a package the player updates from the page.
+fn update_handoff<'a>(os: &str, mac_replaceable: bool, file_url: &'a str, ok_host: bool, page: &'a str) -> Option<&'a str> {
+    let mac_dmg = file_url.to_ascii_lowercase().ends_with(".dmg");
+    if os == "macos" && (!mac_replaceable || !mac_dmg) {
+        return Some(if ok_host { file_url } else { page });
+    }
+    if !(os == "windows" || mac_replaceable) || file_url.is_empty() || !ok_host {
+        return Some(page);
+    }
+    None
 }
 
 /// Whether the launcher opens again after its own update: only while the player still has its
@@ -8501,15 +9978,21 @@ fn reopen_after_update(app: &AppHandle) -> bool {
 
 #[tauri::command(async)]
 fn get_state(st: State<'_, App>) -> Value {
+    state_of(&st)
+}
+
+fn state_of(st: &App) -> Value {
     // Looked up before the library is locked: none of it needs it, and a slow drive or the
     // registry shouldn't hold up everything else that waits on the library.
     let steam = shortcuts::steam_dir().is_some();
     let deck = shortcuts::is_steam_deck();
     let pictures = ingame::shots_dir("").parent().map(|p| p.to_string_lossy().to_string());
-    let moving = st.moving.lock().unwrap().clone();
+    // A game whose folder is on its way to another drive, or being deleted, isn't missing.
+    let mut moving = st.moving.lock().unwrap().clone();
+    moving.extend(st.uninstalling.lock().unwrap().iter().cloned());
     // Games whose folder isn't there right now stay in the Library, marked missing. Their folders
     // are looked at without the lock too: one on a drive that's gone can take seconds to answer.
-    let folders: Vec<(String, PathBuf)> = st.lib.lock().unwrap().installed.values().filter(|g| g.installer_setup.is_empty() || g.exe.is_some()).map(|g| (g.id.clone(), g.path.clone())).collect();
+    let folders: Vec<(String, PathBuf)> = st.lib.lock().unwrap().installed.values().map(|g| (g.id.clone(), g.path.clone())).collect();
     let missing: Vec<String> = folders.into_iter().filter(|(id, p)| !p.is_dir() && !moving.contains(id)).map(|(id, _)| id).collect();
     let l = st.lib.lock().unwrap();
     let mut running: Vec<String> = st.running.lock().unwrap().keys().cloned().collect();
@@ -8548,6 +10031,11 @@ fn get_state(st: State<'_, App>) -> Value {
         // Where the web view draws on the processor, the page leaves out what keeps moving.
         "cpuDraw": cpu_draw(),
         "updateFailed": UPDATE_FAILED.lock().unwrap().clone(),
+        // library.json couldn't be read as the launcher started: the window says why the Library
+        // is empty, and where the list is.
+        "libraryUnread": l.unread_notice(&st.dir),
+        // Hidden in a crash report before it goes on GitHub.
+        "home": usage::home_for_reports(),
     })
 }
 
@@ -8615,6 +10103,7 @@ fn save_settings(st: State<'_, App>, settings: Settings) -> Res<()> {
     let mut l = st.lib.lock().unwrap();
     let told = l.settings.tray_told;
     let discord_was = l.settings.discord;
+    let libs_were = l.settings.all_libraries();
     // The saves folder changes only through its own button (the copies move with it).
     let save_dir = l.settings.save_dir.clone();
     // The proxy changes only through its own command (its password is sealed there).
@@ -8627,9 +10116,18 @@ fn save_settings(st: State<'_, App>, settings: Settings) -> Res<()> {
     l.settings.start_at_login = start_at_login;
     (l.settings.proxy, l.settings.proxy_url, l.settings.proxy_user, l.settings.proxy_pass) = proxy;
     pads::STICK.store(l.settings.pad_stick, Ordering::Relaxed);
+    ech::set_mode(&l.settings.hide_name);
     saves::use_chosen_device(&l.settings.ui);
     let discord_now = l.settings.discord;
     l.save(&st.dir)?;
+    // A library added or taken off the list: the backups of the games in it go where they belong
+    // now (into the library, or the launcher's folder), each checked before the old one goes.
+    let libs = l.settings.all_libraries();
+    if libs != libs_were {
+        library::set_libraries(libs);
+        let (d, installed) = (st.dir.clone(), l.installed.values().cloned().collect::<Vec<Installed>>());
+        std::thread::spawn(move || saves::gather(&d, &installed));
+    }
     drop(l);
     // The Discord status turned on or off: "RecompLauncher" shows or goes with it.
     if discord_now != discord_was {
@@ -8673,7 +10171,7 @@ fn leave_tv_mode(app: AppHandle) -> Res<()> {
     display::leave_tv_mode(&app).map_err(Error::Msg)
 }
 
-/// Settings → Network: the proxy every request goes through. `pass` None keeps the saved one; the
+/// Settings → Networking: the proxy every request goes through. `pass` None keeps the saved one; the
 /// password is sealed like the other secrets and never comes back to the window.
 #[tauri::command(async)]
 fn set_proxy(st: State<'_, App>, mode: String, url: String, user: String, pass: Option<String>) -> Res<Value> {
@@ -8835,6 +10333,7 @@ fn reset_settings(st: State<'_, App>, what: String) -> Res<Settings> {
         "setup" => l.settings.setup_done = false,
         _ => return Err(Error::Msg("Nothing to reset.".into())),
     }
+    ech::set_mode(&l.settings.hide_name);
     l.save(&st.dir)?;
     Ok(l.settings.clone())
 }
@@ -8953,8 +10452,10 @@ pub(crate) async fn remake_main(app: &AppHandle, shown: Shown) {
 /// Text Size from last time.
 fn apply_saved_zoom(app: &AppHandle, w: &tauri::WebviewWindow) {
     let z = app.state::<App>().lib.lock().unwrap().settings.ui.get("ui_scale").and_then(Value::as_f64).filter(|z| (0.5..=2.0).contains(z));
-    if let Some(z) = z {
-        let _ = w.set_zoom(z);
+    // Nobody picked a size yet: that is 100%.
+    let zoom = window_zoom(z.unwrap_or(1.0));
+    if zoom != 1.0 {
+        let _ = w.set_zoom(zoom);
     }
 }
 
@@ -8973,6 +10474,10 @@ const SPLASH_MIN: std::time::Duration = std::time::Duration::from_millis(900);
 
 /// The small start window: the logo in the middle of the screen while the launcher gets ready.
 fn open_splash(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    // Android shows its own start screen, and the app is one window.
+    if cfg!(mobile) {
+        return None;
+    }
     tauri::WebviewWindowBuilder::new(app, "splash", tauri::WebviewUrl::App("splash.html".into()))
         .title("RecompLauncher")
         .inner_size(420.0, 280.0)
@@ -8992,8 +10497,16 @@ fn open_splash(app: &AppHandle) -> Option<tauri::WebviewWindow> {
 const UI_READY_WAIT_MS: u64 = 4000;
 
 #[tauri::command]
-fn ui_ready() {
+fn ui_ready(app: AppHandle) {
     UI_READY.store(true, Ordering::Relaxed);
+    launched_while_starting(&app);
+}
+
+/// An error the window carried on past (a page that couldn't be drawn at start), for the trail:
+/// the player's report then says what went wrong.
+#[tauri::command]
+fn ui_note(text: String) {
+    trail::note(format!("Window: {text}"));
 }
 
 async fn wait_for_ui() {
@@ -9344,6 +10857,9 @@ fn show_main(app: &AppHandle) {
         }
         let _ = w.show();
         let _ = w.set_focus();
+        // Asked for (tray, quick menu, a game closing): it may have kept focus all along, so no
+        // focus event says the player came back.
+        pads::CAME_BACK.store(true, Ordering::Relaxed);
         discord::send(discord::Msg::Shown(true));
         if AWAY.swap(false, Ordering::Relaxed) {
             rest(&w, false);
@@ -9482,25 +10998,27 @@ fn portable_remap(dir: &Path) {
     if was.len() == 2 && was != now {
         let file = dir.join("library.json");
         if let Some(mut v) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
-            fn walk(v: &mut Value, was: &str, now: &str) {
-                match v {
-                    Value::String(s) => {
-                        if s.len() >= 2 && s[..2].eq_ignore_ascii_case(was) && (s.len() == 2 || matches!(s.as_bytes()[2], b'\\' | b'/')) {
-                            *s = format!("{now}{}", &s[2..]);
-                        }
-                    }
-                    Value::Array(a) => a.iter_mut().for_each(|x| walk(x, was, now)),
-                    Value::Object(o) => o.values_mut().for_each(|x| walk(x, was, now)),
-                    _ => {}
-                }
-            }
-            walk(&mut v, &was, &now);
+            remap_drive(&mut v, &was, &now);
             if let Ok(b) = serde_json::to_vec_pretty(&v) {
                 let _ = std::fs::write(&file, b);
             }
         }
     }
     let _ = std::fs::write(&mark, &now);
+}
+
+fn remap_drive(v: &mut Value, was: &str, now: &str) {
+    match v {
+        Value::String(s) => {
+            // Game names and settings are strings too; two bytes can split a Unicode character.
+            if s.get(..2).is_some_and(|drive| drive.eq_ignore_ascii_case(was)) && (s.len() == 2 || matches!(s.as_bytes()[2], b'\\' | b'/')) {
+                *s = format!("{now}{}", &s[2..]);
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| remap_drive(x, was, now)),
+        Value::Object(o) => o.values_mut().for_each(|x| remap_drive(x, was, now)),
+        _ => {}
+    }
 }
 
 /// Whether this launcher is portable, and where it keeps its data, for Settings.
@@ -9584,7 +11102,9 @@ fn process_alive(pid: u32) -> bool {
 /// Started with `--play` (a Steam or desktop shortcut): this process stays open until the game
 /// closes, so Steam shows the player in the game for the whole session. The work is handed to a
 /// second copy (`--handoff`), which either becomes the launcher or passes the game to the one
-/// already running; this one only watches the game's marker.
+/// already running; this one only watches the game's marker. Started by Steam on Windows, it also
+/// starts the game's program when the launcher asks (see play_host), so Steam's overlay and Steam
+/// Input reach the game.
 fn wait_for_play(args: &[String]) -> bool {
     let Some(id) = play_arg(args) else { return false };
     if args.iter().any(|a| a == "--handoff") {
@@ -9596,9 +11116,17 @@ fn wait_for_play(args: &[String]) -> bool {
     // One game of several: the recomp's marker is the one written.
     let id = games::split(&id).filter(|(r, _)| !lib.installed.contains_key(&id) && lib.installed.contains_key(*r)).map(|(r, _)| r.to_string()).unwrap_or(id);
     let Ok(exe) = std::env::current_exe() else { return false };
-    let rest = sysenv::play_handoff_args(args, &|k| if cfg!(target_os = "linux") { std::env::var(k).ok() } else { None });
+    let mut rest = sysenv::play_handoff_args(args, &|k| if cfg!(target_os = "linux") { std::env::var(k).ok() } else { None });
+    let from_steam = sysenv::from_steam(&|k| std::env::var(k).ok());
+    let host = play_host::hosts_game(cfg!(windows), from_steam).then(play_host::listen).flatten();
+    if let Some(h) = &host {
+        rest.push(h.host().arg());
+    }
     if std::process::Command::new(exe).args(&rest).spawn().is_err() {
         return false;
+    }
+    if let Some(h) = host {
+        std::thread::spawn(move || h.serve());
     }
     let file = playing_file(&dir, &id);
     let fresh = |f: &Path| marker_alive(f) && std::fs::metadata(f).ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).map(|e| e.as_secs() < 90).unwrap_or(false);
@@ -9616,8 +11144,8 @@ fn wait_for_play(args: &[String]) -> bool {
     true
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 /// The single-instance plugin, on the Flatpak's own D-Bus name when the launcher runs as one.
+#[cfg(desktop)]
 fn single_instance<R: tauri::Runtime>() -> tauri_plugin_single_instance::Builder<R> {
     let b = tauri_plugin_single_instance::Builder::new();
     #[cfg(target_os = "linux")]
@@ -9629,9 +11157,101 @@ fn single_instance<R: tauri::Runtime>() -> tauri_plugin_single_instance::Builder
     b
 }
 
+/// Second launches that came while the launcher was still starting, before its state was made:
+/// Windows hands one over while it makes the window, before setup has run. Handled once the
+/// page is ready.
+#[cfg(desktop)]
+static LAUNCHED_WHILE_STARTING: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
+
+/// Keeps a second launch for later when the launcher's state isn't made yet (`managed` false):
+/// everything it does needs it. True when kept.
+#[cfg(desktop)]
+fn kept_for_later(managed: bool, argv: &[String]) -> bool {
+    if managed {
+        return false;
+    }
+    LAUNCHED_WHILE_STARTING.lock().unwrap().push(argv.to_vec());
+    true
+}
+
+/// A second launch (a shortcut, a Steam entry, a game link) hands its job to the launcher already
+/// running.
+#[cfg(desktop)]
+fn second_launch(app: &AppHandle, argv: Vec<String>) {
+    // `--quit` (from the installer and uninstaller): the one running closes, wherever it is.
+    if argv.iter().any(|a| a == "--quit") {
+        app.exit(0);
+        return;
+    }
+    let managed = app.try_state::<App>().is_some();
+    if kept_for_later(managed, &argv) {
+        return;
+    }
+    match play_arg(&argv) {
+        // A game link from the website, clicked while the launcher is open (or by the clock).
+        _ if argv.iter().skip(1).any(|a| a.to_ascii_lowercase().starts_with("recomplauncher:")) => {
+            if let Some(id) = argv.iter().skip(1).find_map(|a| link_game(a)) {
+                open_link(app, id);
+            } else {
+                show_main(app);
+            }
+        }
+        Some(id) => {
+            let id = app.state::<App>().lib.lock().unwrap().resolve_project_id(&id);
+            let from = PlayFrom::handoff(&argv);
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let rid = recomp_of(&app.state::<App>(), &id);
+                if options_first(&app, &rid) {
+                    return;
+                }
+                ready_look(&app, &rid).await;
+                let sync = cloud::sync_quiet(&app, &id).await;
+                if let Err(e) = sync.and_then(|()| start_game_from(&app, &id, &from)) {
+                    show_main(&app);
+                    let _ = app.emit("toast", e.to_string());
+                }
+            });
+        }
+        None => {
+            show_main(app);
+            if argv.iter().any(|a| a == "--bigpicture") {
+                let _ = app.emit("bigpicture", true);
+            }
+        }
+    }
+}
+
+/// The second launches kept while the launcher was starting, handled now that its page is ready,
+/// or once the wait for it is over (a page that never says so). Each is handled once: the first of
+/// the two takes them all.
+#[cfg(desktop)]
+fn launched_while_starting(app: &AppHandle) {
+    handle_kept(|argv| second_launch(app, argv));
+}
+
+/// Takes the kept second launches and hands each to `handle`.
+#[cfg(desktop)]
+fn handle_kept(mut handle: impl FnMut(Vec<String>)) {
+    let waiting = std::mem::take(&mut *LAUNCHED_WHILE_STARTING.lock().unwrap());
+    for argv in waiting {
+        handle(argv);
+    }
+}
+
+/// A phone never starts a second copy of the launcher.
+#[cfg(mobile)]
+fn launched_while_starting(_app: &AppHandle) {}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // First, before any thread starts: the test control token leaves the environment here, so
+    // games and tools the launcher starts never see it.
+    test_control::take_from_env();
     #[cfg(windows)]
     say_why_it_stopped();
+    #[cfg(not(windows))]
+    note_panics();
     #[cfg(target_os = "linux")]
     sysenv::prepare_start(data_dir_early());
     #[cfg(target_os = "linux")]
@@ -9641,45 +11261,21 @@ pub fn run() {
     }
     // Keep what the session's bursts leave in the allocator's arenas from staying (on Linux).
     sysenv::tune_allocator();
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Android: installing, opening and uninstalling the games through Android, and the window (android.rs).
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(android::plugin()).plugin(android::screen_plugin());
+    // Desktop only: a phone never starts a second copy of the launcher.
+    #[cfg(desktop)]
+    let builder = builder
         // A second launch (a shortcut, a Steam entry) hands its job to the launcher already running.
         // `--quit` (from the installer and uninstaller): the one running closes, wherever it is.
         // On D-Bus as the app id, not the Tauri identifier: a Flatpak may only own names under its
         // own id, so a second copy would start instead of handing over.
-        .plugin(single_instance().callback(|app, argv, _cwd| match play_arg(&argv) {
-            _ if argv.iter().any(|a| a == "--quit") => app.exit(0),
-            // A game link from the website, clicked while the launcher is open (or by the clock).
-            _ if argv.iter().skip(1).any(|a| a.to_ascii_lowercase().starts_with("recomplauncher:")) => {
-                if let Some(id) = argv.iter().skip(1).find_map(|a| link_game(a)) {
-                    open_link(app, id);
-                } else {
-                    show_main(app);
-                }
-            }
-            Some(id) => {
-                let id = app.state::<App>().lib.lock().unwrap().resolve_project_id(&id);
-                let steam = sysenv::steam_launch_from_args(&argv);
-                let app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    let rid = recomp_of(&app.state::<App>(), &id);
-                    if options_first(&app, &rid) {
-                        return;
-                    }
-                    ready_look(&app, &rid).await;
-                    let sync = cloud::sync_quiet(&app, &id).await;
-                    if let Err(e) = sync.and_then(|()| start_game_with_steam(&app, &id, steam.as_ref())) {
-                        show_main(&app);
-                        let _ = app.emit("toast", e.to_string());
-                    }
-                });
-            }
-            None => {
-                show_main(app);
-                if argv.iter().any(|a| a == "--bigpicture") {
-                    let _ = app.emit("bigpicture", true);
-                }
-            }
-        }).build())
+        .plugin(single_instance().callback(|app, argv, _cwd| second_launch(app, argv)).build())
+        // F12 screenshots and the quick menu while a game runs (ingame.rs).
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build());
+    builder
         .on_window_event(|w, ev| {
             if w.label() != "main" {
                 return;
@@ -9723,6 +11319,8 @@ pub fn run() {
                 tauri::WindowEvent::Focused(f) => {
                     pads::FOCUSED.store(*f, Ordering::Relaxed);
                     if *f {
+                        // Switching to the launcher during a game gives it the controller again.
+                        pads::CAME_BACK.store(true, Ordering::Relaxed);
                         away(w, false);
                         // However the window came back, a focused window is one the player sees.
                         discord::send(discord::Msg::Shown(true));
@@ -9744,7 +11342,6 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         // Pictures through the disk cache: rlimg://<address>.
         .register_asynchronous_uri_scheme_protocol("rlimg", |ctx, req, responder| {
             let app = ctx.app_handle().clone();
@@ -9847,30 +11444,17 @@ pub fn run() {
                     let _ = std::fs::remove_file(d.join(f));
                 }
             }
-            // The player's proxy (Settings → Network): off, the system's, or their own.
+            // The player's proxy (Settings → Networking): off, the system's, or their own.
             {
                 let l = Library::load(&dir);
                 let pass = secret::open(&l.settings.proxy_pass).unwrap_or_default();
                 if let Err(e) = net::set_proxy(&l.settings.proxy, &l.settings.proxy_url, &l.settings.proxy_user, &pass) {
                     trail::note(format!("Proxy setting not used: {e}"));
                 }
+                // Hide the Site's Name (Settings → Networking): Automatic, Always or Never.
+                ech::set_mode(&l.settings.hide_name);
             }
-            let http = net::with_proxy(reqwest::Client::builder())
-                .user_agent(concat!("RecompLauncher/", env!("CARGO_PKG_VERSION")))
-                // Redirects are followed (GitHub's and SourceForge's downloads go through them), but
-                // never from https down to plain http.
-                .redirect(reqwest::redirect::Policy::custom(|a| {
-                    if a.previous().len() >= 10 {
-                        a.error("too many redirects")
-                    } else if a.url().scheme() != "https" && a.previous().iter().any(|u| u.scheme() == "https") {
-                        a.error("a redirect away from https")
-                    } else {
-                        a.follow()
-                    }
-                }))
-                // Slow DNS or a busy mobile connection can take a while to connect.
-                .connect_timeout(std::time::Duration::from_secs(15))
-                .build()?;
+            let http = net::client_builder().build()?;
             #[allow(unused_mut)]
             let mut lib = Library::load(&dir);
             // An update the launcher was closed in the middle of: finished, or undone, before
@@ -9888,6 +11472,7 @@ pub fn run() {
             // its library. Copies kept in the launcher's folder before go there (once: they're
             // moved), and any made beside a game while the player's folder was away go to it.
             saves::set_root(lib.settings.save_dir.clone());
+            library::set_libraries(lib.settings.all_libraries());
             {
                 let d = dir.clone();
                 let installed: Vec<Installed> = lib.installed.values().cloned().collect();
@@ -9935,12 +11520,15 @@ pub fn run() {
                 started: Mutex::default(),
                 download_slot: Arc::new(tokio::sync::Semaphore::new(1)),
                 moving: Mutex::default(),
+                uninstalling: Mutex::default(),
                 overlay_open: AtomicBool::new(false),
                 looked: Mutex::new(HashSet::new()),
                 headless: AtomicBool::new(play.is_some()),
             });
             // Achievements: what the website said about this account last time.
             ach::init(&app.state::<App>().dir);
+            // ...and whatever an earlier run couldn't send goes now.
+            ach::sync_at_start(app.handle());
             #[cfg(windows)]
             watch_outside(app.handle().clone());
             if let Some(w) = app.get_webview_window("main") {
@@ -10030,6 +11618,11 @@ pub fn run() {
             }
             // A new build or a recomp's release, pushed by the website the moment it's out.
             push::start(app.handle().clone());
+            // Test control, for testing a build with an agent (off unless asked for: see
+            // test_control). Not for a game's shortcut start, which has no window to drive.
+            if play.is_none() {
+                test_control::start(app.handle());
+            }
             // Discord: "RecompLauncher" while the launcher's window is open and no game runs.
             if g_discord(&app.state::<App>()) {
                 discord_idle(&app.state::<App>(), true);
@@ -10067,6 +11660,10 @@ pub fn run() {
             let handle = app.handle().clone();
             match play {
                 Some(id) => {
+                    // The copy Steam started (Windows) starts the program here too: one way for
+                    // both. Steam's launch context is this process's own, so it isn't taken from
+                    // the handoff.
+                    let from = PlayFrom { steam: None, host: play_host::Host::from_args(&std::env::args().collect::<Vec<_>>()) };
                     tauri::async_runtime::spawn(async move {
                         let rid = recomp_of(&handle.state::<App>(), &id);
                         if options_first(&handle, &rid) {
@@ -10074,7 +11671,7 @@ pub fn run() {
                         }
                         ready_look(&handle, &rid).await;
                         let sync = cloud::sync_quiet(&handle, &id).await;
-                        if let Err(e) = sync.and_then(|()| start_game(&handle, &id)) {
+                        if let Err(e) = sync.and_then(|()| start_game_from(&handle, &id, &from)) {
                             show_main(&handle);
                             let _ = handle.emit("toast", e.to_string());
                         }
@@ -10103,6 +11700,9 @@ pub fn run() {
                     let opened = Instant::now();
                     tauri::async_runtime::spawn(async move {
                         wait_for_ui().await;
+                        // A page that never said it was ready: the second launches kept while it
+                        // started are handled now instead.
+                        launched_while_starting(&handle);
                         let Some(w) = handle.get_webview_window("main") else {
                             if let Some(s) = &splash {
                                 let _ = s.close();
@@ -10136,9 +11736,12 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            take_link, ui_ready, pause, download_limits, installer::installer_run, installer::installer_cancel, installer::installer_check, installer::installer_done,
+            take_link, ui_ready, ui_note, pause, android_sync, android_files_access, android_ask_files_access, android_back, android_orientation, android_edges, android_insets, android_device, android_haptic, android_to_back, android_played, android_apps, android_add_app, android_install_allowed, download_limits,
             emulator_folders,
             games_rom_folder,
+            android_copies,
+            android_cloud_saves,
+            android_log,
             games_rom_state,
             rom_games,
             rom_parts,
@@ -10172,18 +11775,18 @@ pub fn run() {
             forget_game,
             remove_github,
             take_options_asked,
-            get_state, get_catalog, get_releases, net_state, check_updates, launcher_update, install, cancel, uninstall, play, stop, set_exe, forget_program, set_setup_mode, open_folder,
-            save_settings, set_start_at_login, list_monitors, prepare_tv_mode, leave_tv_mode, open_url, libraries, move_game, game_sizes, game_size, backups, backup_now, restore_backup, pc_check, set_ui_scale, update_retry, ge_proton_install, proton_now, repo_readme, install_vcredist, scan_roms, rom_matches, copy_files, support_local,
-            desktop_shortcut, refresh_shortcut_art, open_app_control, fs_paste, portable_info, make_portable, add_to_steam, launcher_to_steam, steam_sync::steam_sync_now, steam_sync::steam_sync_state, steam_sync::steam_remove_all, recent_log, screenshots, open_shots, overlay_action, overlay_state, is_handheld, skip_backup, set_cover, art::art_source, art::art_open, art::art_save, art::art_search, art::art_for, all_screenshots, delete_screenshot,
-            copy_screenshot, show_screenshot, controllers, prefetch_images, versions, build_check, news, game_info, mods_state, mods_online,
-            mod_install, mod_remove, open_mods, send_report, beta_feedback, game_programs, run_program, game_root, boot::boot_builtin, update_launcher, resume_game, game_setup, set_game_copy, free_up_space, set_update_copy, set_game_setting, set_game_slider, set_game_binding, reset_game_bindings, usage::report_preview, usage::profile_report, usage::my_reports, usage::report_reply,
-            recomp_games, adopt::move_listing, update_info, set_proxy, umu_repair, dlss_fetch, dlss_set, dlss_state, dlss_remove, cloud::library_pull, cloud::library_push, cloud::playtime_push, cloud::playtime_pull, cloud::spons_mine, cloud::spons_seen, cloud::saves_open_backups, game_action, setup_copy, setup_cancel, setup_status, setup_begin, setup_end, setup_input_set, setup_key_remove, setup_inputs_run, easy_setup, set_game_options,
+            get_state, get_catalog, pc_list, get_releases, net_state, check_updates, launcher_update, install, cancel, uninstall, play, stop, set_exe, forget_program, set_setup_mode, open_folder, open_setup_log,
+            save_settings, set_start_at_login, list_monitors, prepare_tv_mode, leave_tv_mode, open_url, libraries, move_game, game_sizes, game_size, backups, backup_now, restore_backup, pc_check, set_ui_scale, update_retry, install_jobs, ge_proton_install, proton_now, repo_readme, install_vcredist, scan_roms, rom_matches, copy_files, support_local,
+            desktop_shortcut, refresh_shortcut_art, open_app_control, fs_paste, portable_info, make_portable, add_to_steam, launcher_to_steam, steam_sync::steam_sync_now, steam_sync::steam_sync_state, steam_sync::steam_remove_all, recent_log, screenshots, open_shots, overlay_action, overlay_state, is_handheld, skip_backup, set_cover, art::art_source, art::art_open, art::art_save, art::art_search, art::art_for, launchbox::launchbox_find, launchbox::launchbox_search, launchbox::launchbox_pictures, all_screenshots, delete_screenshot,
+            copy_screenshot, show_screenshot, controllers, pads_window_off, pad_right_stick, prefetch_images, versions, build_check, news, game_info, mods_state, mods_online,
+            mod_install, mod_remove, open_mods, send_report, beta_feedback, logs_zip::export_logs, game_programs, start_with_programs, game_root, update_launcher, resume_game, game_setup, set_game_copy, free_up_space, set_update_copy, set_game_setting, set_game_slider, set_game_binding, reset_game_bindings, usage::report_preview, usage::profile_report, usage::my_reports, usage::report_reply, usage::review_delete,
+            recomp_games, adopt::move_listing, update_info, set_proxy, umu_repair, dlss_fetch, dlss_set, dlss_state, dlss_remove, cloud::library_pull, cloud::library_push, cloud::playtime_push, cloud::playtime_pull, cloud::playtime_reset, cloud::spons_mine, cloud::spons_seen, cloud::home_layout, cloud::saves_open_backups, game_action, setup_copy, setup_cancel, setup_status, setup_begin, setup_end, setup_window_copy, setup_input_set, setup_key_remove, setup_inputs_run, game_support, set_game_options,
             set_prepare_opts,
             convert_plan,
             convert_copy,
             convert_cancel, looks_info, set_look, look_picture, ui_data,
-            reset_settings, tray::tray_words, tray::quit_launcher, ach::ach_access, ach::ach_status, ach::ach_apply, ach::ach_profile, ach::ach_games, ach::ach_board, ach::ach_game_web, ach::ach_report, ach::ach_tracker_get, ach::ach_game, ach::ach_set_disc, ach::ach_set_folder, ach::ach_sound, ach::ach_log, ach::ach_peek, ach::ach_rule, ach::ach_reset, ach::ach_test_toast, ach::ach_toast_take, ach::ach_toast_done, cloud::account_start, cloud::account_poll, cloud::account_cancel, cloud::account_state, cloud::account_signout,
-            cloud::saves_check, cloud::saves_pick, cloud::saves_cloud, download_history, report_counts, play_reports, cloud::saves_info, cloud::saves_status, cloud::saves_peek, cloud::saves_upload_now, cloud::cloud_retry, cloud::saves_overview, cloud::saves_backup, cloud::saves_restore, cloud::saves_cloud_delete, cloud::saves_share, cloud::saves_set_place, cloud::saves_add_place, cloud::saves_remove_place, cloud::saves_open, saves_set_root, saves_open_root, missing_files, missing_made, dll_check, dll_aside, gpu_choice, prefer_fast_gpu, copy_check, wine_tools, deck_scores, latest_counts, team_notes, trending, ig_info, ig_view, usage::notifies, usage::notify, usage::pc_specs, usage::recomp_request,
+            reset_settings, tray::tray_words, tray::quit_launcher, ach::ach_access, ach::ach_status, ach::ach_apply, ach::ach_profile, prof::prof_card, ach::ach_games, ach::ach_board, ach::ach_game_web, ach::ach_report, ach::ach_tracker_get, ach::ach_game, ach::ach_send_now, ach::ach_set_disc, ach::ach_set_folder, ach::ach_sound, ach::ach_log, ach::ach_peek, ach::ach_rule, ach::ach_reset, ach::ach_reset_game, ach::ach_test_toast, ach::ach_toast_take, ach::ach_toast_done, cloud::account_start, cloud::account_poll, cloud::account_cancel, cloud::account_state, cloud::account_signout,
+            cloud::saves_check, cloud::saves_pick, cloud::saves_play_without_cloud, cloud::saves_cloud, cloud::saves_cloud_follow_all, download_history, report_counts, play_reports, want_count, cloud::saves_info, cloud::saves_status, cloud::saves_peek, cloud::saves_upload_now, cloud::cloud_retry, cloud::saves_overview, cloud::saves_backup, cloud::saves_restore, cloud::saves_cloud_delete, cloud::saves_share, cloud::saves_set_place, cloud::saves_set_override, cloud::saves_add_place, cloud::saves_remove_place, cloud::saves_open, saves_set_root, saves_open_root, missing_files, missing_made, dll_check, dll_aside, gpu_choice, prefer_fast_gpu, copy_check, wine_tools, deck_scores, latest_counts, team_notes, trending, ig_info, ig_view, usage::pc_specs, usage::recomp_request,
             adopt::adopt_scan, adopt::migrate_scan, adopt::migrate_pick, adopt::adopt_pick, adopt::adopt_add, adopt::adopt_check, adopt::set_project, usage::usage_hello, usage::usage_event, usage::data_ids, usage::reset_ids, ping::usage_open, ping::usage_mode, usage::run_report, cloud::inbox, cloud::inbox_done, cloud::betas, cloud::beta_join, cloud::beta_leave, launcher_notes, scan_info, devtools::dev_add, devtools::add_any, devtools::dev_check, devtools::dev_starter, fs_places, fs_list, fs_extract, gb_mods, gb_mod, gb_install
         ])
         .build(tauri::generate_context!())
@@ -10200,6 +11803,7 @@ pub fn run() {
                 // on its way then leaves the launcher closed (see update_launcher).
                 tauri::RunEvent::ExitRequested { .. } => update_launch::note_quitting(),
                 tauri::RunEvent::Exit => {
+                    stop_setups();
                     pads::stop();
                     ping::close(app);
                 }
@@ -10208,8 +11812,142 @@ pub fn run() {
         });
 }
 
+#[cfg(all(test, desktop))]
+mod second_launch_tests {
+    use super::*;
+
+    // Not through Tauri's mock app: its code needs Common Controls v6, which only the launcher's
+    // own program gets (tauri-build links the Windows manifest into binaries, not test programs),
+    // so on Windows the test program wouldn't start.
+    // The kept launches are one list for the whole test program: one test at a time uses it.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    fn launch(game: &str) -> Vec<String> {
+        vec!["recomplauncher".to_string(), "--play".to_string(), game.to_string()]
+    }
+
+    /// What `handle_kept` hands over, in order.
+    fn handled() -> Vec<Vec<String>> {
+        let mut got = Vec::new();
+        handle_kept(|argv| got.push(argv));
+        got
+    }
+
+    #[test]
+    fn a_second_launch_before_the_launchers_state_is_made_waits_for_the_page() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let argv = launch("some-game");
+        assert!(kept_for_later(false, &argv));
+        assert_eq!(std::mem::take(&mut *LAUNCHED_WHILE_STARTING.lock().unwrap()), vec![argv]);
+    }
+
+    #[test]
+    fn kept_launches_are_handled_once_when_the_page_is_ready_and_the_fallback_finds_none() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(kept_for_later(false, &launch("a")));
+        assert!(kept_for_later(false, &launch("b")));
+        // The page says it's ready.
+        assert_eq!(handled(), vec![launch("a"), launch("b")]);
+        // The wait for the page ends after it: nothing is handled twice.
+        assert!(handled().is_empty());
+    }
+
+    #[test]
+    fn kept_launches_are_handled_once_by_the_fallback_when_the_page_never_says_its_ready() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(kept_for_later(false, &launch("a")));
+        // The wait for the page ends.
+        assert_eq!(handled(), vec![launch("a")]);
+        // The page says it's ready late: nothing is handled twice.
+        assert!(handled().is_empty());
+    }
+
+    #[test]
+    fn a_launch_kept_between_the_page_and_the_fallback_is_handled_by_the_fallback() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(kept_for_later(false, &launch("a")));
+        assert_eq!(handled(), vec![launch("a")]);
+        assert!(kept_for_later(false, &launch("b")));
+        assert_eq!(handled(), vec![launch("b")]);
+        assert!(handled().is_empty());
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn install_states_give_a_page_that_missed_a_message_where_each_install_is() {
+        use super::install::Progress;
+        use std::collections::HashMap;
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let old = now.checked_sub(Duration::from_secs(300)).unwrap_or(now);
+        let mut seen: HashMap<String, (Progress, Instant)> = HashMap::new();
+        seen.insert("dl".into(), (Progress::new("dl", "download", 5, 10), now));
+        seen.insert("ok".into(), (Progress::new("ok", "done", 0, 0), now));
+        seen.insert("long-ago".into(), (Progress::new("long-ago", "error", 0, 0), old));
+        let live = vec!["dl".to_string(), "fresh".to_string()];
+        let mut got: Vec<(String, &str)> = super::install_states(&live, &seen).into_iter().map(|p| (p.id, p.phase)).collect();
+        got.sort();
+        // A running install says where it got to, or "prepare" before it has said anything; one that
+        // just ended says how; one that ended long ago is left out.
+        assert_eq!(got, vec![("dl".to_string(), "download"), ("fresh".to_string(), "prepare"), ("ok".to_string(), "done")]);
+        if old < now {
+            assert!(!super::install_states(&[], &seen).iter().any(|p| p.id == "long-ago"));
+        }
+    }
+
+    #[test]
+    fn text_size_100_is_a_little_under_the_engines_own_size() {
+        assert_eq!(super::window_zoom(1.0), 0.93);
+        // Every choice keeps its step from the one before it.
+        let sizes = [0.9, 1.0, 1.1, 1.25, 1.5];
+        for pair in sizes.windows(2) {
+            assert!(super::window_zoom(pair[0]) < super::window_zoom(pair[1]));
+        }
+        assert!(super::window_zoom(1.1) > 1.0);
+    }
+
+    #[test]
+    fn portable_drive_remap_preserves_unicode_labels() {
+        let mut library = json!({
+            "installed": {"game": {"name": "ゼルダの伝説", "path": "E:\\Games\\ゼルダ", "exe": "遊ぶ.exe"}},
+            "settings": {"ui": {"label": "🎮 Library", "note": "Aé", "choices": ["界", "é", "", "E", null]}}
+        });
+        let mut expected = library.clone();
+        expected["installed"]["game"]["path"] = json!("F:\\Games\\ゼルダ");
+        super::remap_drive(&mut library, "E:", "F:");
+        assert_eq!(library, expected);
+    }
+
+    #[test]
+    fn portable_drive_remap_only_changes_matching_drive_paths() {
+        let mut paths = json!(["E:", "e:\\Games\\Game.exe", "E:/Games/data", "D:\\Games", "E:relative", "E::label", "Elsewhere", {"folder": "E:/nested", "number": 2}]);
+        super::remap_drive(&mut paths, "E:", "F:");
+        assert_eq!(paths, json!(["F:", "F:\\Games\\Game.exe", "F:/Games/data", "D:\\Games", "E:relative", "E::label", "Elsewhere", {"folder": "F:/nested", "number": 2}]));
+    }
+
+
+    /// Uninstalling a Nix AppImage's game: its links into a store outside the folder go as links,
+    /// and nothing they point at is ever deleted.
+    #[cfg(unix)]
+    #[test]
+    fn uninstalling_never_deletes_what_a_link_out_of_the_folder_points_at() {
+        let d = std::env::temp_dir().join(format!("rl-uninstall-outside-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (game, store) = (d.join("game"), d.join("nix/store/0000-rl-test-game"));
+        std::fs::create_dir_all(store.join("bin")).unwrap();
+        std::fs::write(store.join("bin/game"), "the store's").unwrap();
+        std::fs::create_dir_all(game.join("nix")).unwrap();
+        std::os::unix::fs::symlink(store.join("bin/game"), game.join("entrypoint")).unwrap();
+        std::os::unix::fs::symlink(&store, game.join("nix/store")).unwrap();
+        std::os::unix::fs::symlink("/nix/store/0000-rl-test-gone/bin/game", game.join("dangling")).unwrap();
+        let left = super::remove_game_folder(&game);
+        assert!(left.is_empty(), "{left:?}");
+        assert!(std::fs::symlink_metadata(&game).is_err());
+        assert_eq!(std::fs::read_to_string(store.join("bin/game")).unwrap(), "the store's");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     // Longshot's case: built, its dump freed (Free Up Space), and its setup step names the dump.
     fn freed_game() -> (crate::profile::Profile, crate::library::Installed) {
@@ -10270,6 +12008,28 @@ mod tests {
     }
 
     #[test]
+    fn the_copy_in_the_setup_window_asks_for_what_its_format_requires() {
+        let p: profile::Profile = serde_json::from_value(serde_json::json!({ "inputs": [
+            { "id": "game", "label": "Your game", "formats": [{ "type": "file", "extensions": ["xci"] }, { "type": "file", "extensions": ["nsp"], "requires": ["firmware"] }] },
+            { "id": "firmware", "label": "Firmware folder", "role": "other", "formats": [{ "type": "folder" }] }
+        ]})).unwrap();
+        let dir = std::env::temp_dir().join(format!("rl-window-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let nsp = dir.join("game.nsp");
+        std::fs::write(&nsp, b"package").unwrap();
+        let g = Installed { path: dir.clone(), ..Default::default() };
+        let firmware = |g: &Installed| crate::inputs::rows(&p, g, &dir).unwrap()[1].active;
+        let rid = "window-copy-test";
+        assert!(!firmware(&super::with_window_copy(rid, &p, g.clone())));
+        super::WINDOW_COPY.lock().unwrap().get_or_insert_with(HashMap::new).insert(rid.into(), nsp);
+        assert!(firmware(&super::with_window_copy(rid, &p, g.clone())), "an NSP in the box asks for the firmware folder before Set Up");
+        assert!(g.setup_inputs.is_empty(), "never kept as a pick");
+        super::clear_pending(rid);
+        assert!(!firmware(&super::with_window_copy(rid, &p, g.clone())), "the window closed: gone");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn play_keeps_a_file_that_is_still_picked() {
         let (p, mut g) = freed_game();
         let dump = std::env::temp_dir().join(format!("rl-freed-{}.bin", std::process::id()));
@@ -10290,7 +12050,7 @@ mod tests {
             "start": { "program": ["game.exe"], "args": ["--game", "{input:jar}"] }
         }))
         .unwrap();
-        assert_eq!(super::profile_covers(&p)["easy_setup"], true);
+        assert_eq!(super::support_answer(&p)["easy"], true);
     }
 
     #[test]
@@ -10301,7 +12061,128 @@ mod tests {
             "start": { "program": ["game.exe"] }
         }))
         .unwrap();
-        assert_eq!(super::profile_covers(&p)["easy_setup"], false);
+        assert_eq!(super::support_answer(&p)["easy"], false);
+    }
+
+    #[test]
+    fn launcher_support_does_not_count_a_game_block_without_a_program_as_easy_setup() {
+        let p: crate::profile::Profile = serde_json::from_value(serde_json::json!({ "format": 1, "game": { "kind": "folder" } })).unwrap();
+        assert_eq!(super::support_answer(&p)["easy"], false);
+    }
+
+    // A game folder holding this recomplauncher.json, for support_for.
+    fn folder_with_file(name: &str, file: serde_json::Value) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("rl-support-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("recomplauncher.json"), file.to_string()).unwrap();
+        dir
+    }
+
+    // Mario Tennis Fever's file as released (v0.1.2): `config.file` is one path, not a list, so
+    // the launcher can't read the file at all, though every section is there.
+    fn unreadable_like_mtf() -> serde_json::Value {
+        serde_json::json!({
+            "format": 1,
+            "game": { "kind": "folder", "check": { "file": "exefs/main" } },
+            "start": { "program": ["mtf-recomp.exe"] },
+            "saves": ["{install}/profile"],
+            "config": [{ "id": "main", "format": "ini", "file": "{install}/mtf.ini" }],
+            "settings": [{ "id": "fps", "label": "FPS", "choices": [{ "label": "60", "set": { "FPS_LIMIT": "60" } }] }],
+            "prepare": { "program": ["Setup.exe"], "args": ["--prepare", "--game", "{game}"], "done": ["{install}/mtf-recomp.exe"] }
+        })
+    }
+
+    #[test]
+    fn launcher_support_gives_only_the_problem_for_a_file_the_launcher_cant_read() {
+        let dir = folder_with_file("unreadable", unreadable_like_mtf());
+        let found = super::support_for(Some(&installed_at(&dir)), &serde_json::Value::Null);
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(found, Some(serde_json::json!({ "problem": "\"config[0].file\" should be a list." })));
+    }
+
+    #[test]
+    fn launcher_support_gives_nothing_for_a_folder_without_a_file() {
+        let dir = std::env::temp_dir().join(format!("rl-support-none-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let found = super::support_for(Some(&installed_at(&dir)), &serde_json::Value::Null);
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(found, None);
+    }
+
+    #[test]
+    fn launcher_support_counts_every_feature_of_a_complete_file() {
+        let mut file = unreadable_like_mtf();
+        file["config"][0]["file"] = serde_json::json!([{ "path": "{install}/mtf.ini" }]);
+        file["game"]["dumps"] = serde_json::json!([{ "name": "USA", "crc32": "1234abcd" }]);
+        let dir = folder_with_file("complete", file);
+        let found = super::support_for(Some(&installed_at(&dir)), &serde_json::Value::Null).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!((found["from"].as_str(), found["easy"].as_bool(), found["tag"].as_bool()), (Some("folder"), Some(true), Some(true)));
+        for k in ["easy_setup", "settings", "prepare", "verified", "saves"] {
+            assert_eq!(found[k], "p", "{k}");
+        }
+    }
+
+    // An installed game in `dir`, at release v1 (the catalog entries below are at v1 too).
+    fn installed_at(dir: &std::path::Path) -> crate::library::Installed {
+        crate::library::Installed { id: "game".into(), path: dir.to_path_buf(), tag: "v1".into(), ..Default::default() }
+    }
+
+    // A catalog entry at release v1 with our profile turned on for it, pinned to v1.
+    fn with_ours(mut entry: serde_json::Value, ours: serde_json::Value) -> serde_json::Value {
+        entry["tag"] = "v1".into();
+        entry["ours"] = serde_json::json!({ "profile": ours, "tag": "v1" });
+        entry
+    }
+
+    const START: &str = r#"{ "program": ["game.exe"] }"#;
+
+    #[test]
+    fn launcher_support_credits_our_profile_turned_on_by_hand_with_the_easy_setup_tag() {
+        let ours = serde_json::json!({ "format": 1, "game": { "kind": "folder" }, "start": serde_json::from_str::<serde_json::Value>(START).unwrap(), "saves": ["{install}/save"] });
+        let found = super::support_for(None, &with_ours(serde_json::json!({ "id": "game" }), ours)).unwrap();
+        assert_eq!((found["from"].as_str(), found["easy"].as_bool(), found["tag"].as_bool()), (Some("ours"), Some(true), Some(true)));
+        assert_eq!((found["easy_setup"].as_str(), found["saves"].as_str(), found["settings"].as_str()), (Some("l"), Some("l"), Some("")));
+    }
+
+    #[test]
+    fn launcher_support_never_tags_an_older_profile_of_ours() {
+        // A catalog from before launcher_from: our profile, set up as before, never shown as Easy Setup.
+        let launcher = serde_json::json!({ "format": 1, "game": { "kind": "folder" }, "start": serde_json::from_str::<serde_json::Value>(START).unwrap() });
+        let found = super::support_for(None, &serde_json::json!({ "id": "game", "tag": "v1", "launcher": launcher })).unwrap();
+        assert_eq!((found["from"].as_str(), found["easy"].as_bool(), found["tag"].as_bool(), found["easy_setup"].as_str()), (Some("store"), Some(true), Some(false), Some("l")));
+    }
+
+    #[test]
+    fn launcher_support_says_which_parts_our_profile_fills_in_for_the_projects_file() {
+        let theirs = serde_json::json!({ "format": 1, "game": { "kind": "folder" }, "start": serde_json::from_str::<serde_json::Value>(START).unwrap() });
+        let dir = folder_with_file("ours-fills", theirs);
+        let ours = serde_json::json!({ "format": 1, "start": { "program": ["other.exe"] }, "saves": ["{install}/save"] });
+        let found = super::support_for(Some(&installed_at(&dir)), &with_ours(serde_json::json!({ "id": "game" }), ours)).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!((found["from"].as_str(), found["tag"].as_bool()), (Some("folder"), Some(true)));
+        assert_eq!((found["easy_setup"].as_str(), found["saves"].as_str()), (Some("p"), Some("l")));
+        assert_eq!(found["ours"], serde_json::json!(["saves"]));
+    }
+
+    #[test]
+    fn troubleshoot_says_to_set_up_again_once_our_older_profile_is_gone() {
+        let g = crate::library::Installed { id: "game".into(), one_road: format!("again: {}", crate::one_road::SEVERAL), ..Default::default() };
+        let c = super::set_up_again(&g, None).unwrap();
+        assert_eq!((c.level, c.detail.as_str(), c.fix), ("warn", crate::one_road::SEVERAL, "setexe"));
+        // While the catalog still carries it, the game still plays as it did.
+        let p: crate::profile::Profile = serde_json::from_value(serde_json::json!({ "format": 1 })).unwrap();
+        assert!(super::set_up_again(&g, Some(&p)).is_none());
+        // Moved, or never ours: nothing to say.
+        for done in ["moved", ""] {
+            let g = crate::library::Installed { one_road: done.into(), ..g.clone() };
+            assert!(super::set_up_again(&g, None).is_none());
+        }
+    }
+
+    #[test]
+    fn launcher_support_gives_nothing_for_a_plain_game() {
+        assert_eq!(super::support_for(None, &serde_json::json!({ "id": "game", "tag": "v1" })), None);
     }
 
     #[test]
@@ -10330,6 +12211,126 @@ mod tests {
         use super::{listed_repo, Installed};
         let g = Installed { id: "mine".into(), repo: "someone/own-recomp".into(), ..Default::default() };
         assert_eq!(listed_repo(&g, None), "someone/own-recomp");
+    }
+
+    fn tagged_release(tag: &str, prerelease: bool) -> super::Release {
+        let file = serde_json::json!({ "name": "game-linux-x64-windows-macos-arm64.zip", "browser_download_url": "https://github.com/a/b/releases/download/t/game.zip", "size": 10 });
+        serde_json::from_value(serde_json::json!({ "tag_name": tag, "prerelease": prerelease, "published_at": "2026-11-01T00:00:00Z", "assets": [file] })).unwrap()
+    }
+
+    #[test]
+    fn the_same_version_with_a_v_isnt_an_update() {
+        let g = super::Installed { id: "g".into(), tag: "1.0.0".into(), ..Default::default() };
+        let rels = vec![tagged_release("v1.0.0", false)];
+        assert_eq!(super::offered_update(&g, None, &rels), None);
+    }
+
+    #[test]
+    fn a_prerelease_tag_without_its_v_isnt_sent_back_to_stable() {
+        let g = super::Installed { id: "g".into(), tag: "2.0.0-beta.1".into(), ..Default::default() };
+        let rels = vec![tagged_release("v2.0.0-beta.1", true), tagged_release("v1.9.0", false)];
+        assert_eq!(super::offered_update(&g, None, &rels), None);
+    }
+
+    /// A pre-release of only the tools the game builds with, like Forza Horizon 1 ReImagined's
+    /// llvm-mirror one: no build for any PC.
+    fn tools_release(tag: &str) -> super::Release {
+        let names = ["cmake-4.4.4-windows-x86_64.zip", "cmake-4.4.4-linux-x86_64.tar.gz", "ninja-linux.zip", "clang+llvm-23.1.3-x86_64-pc-windows-msvc.tar.xz", "LLVM-23.1.3-Linux-X64.tar.xz"];
+        let files: Vec<serde_json::Value> = names.iter().map(|n| serde_json::json!({ "name": n, "browser_download_url": format!("https://github.com/a/b/releases/download/{tag}/{n}"), "size": 10 })).collect();
+        serde_json::from_value(serde_json::json!({ "tag_name": tag, "prerelease": true, "published_at": "2026-11-02T00:00:00Z", "assets": files })).unwrap()
+    }
+
+    #[test]
+    fn a_beta_player_is_offered_the_newer_beta_under_a_tools_only_prerelease() {
+        let g = super::Installed { id: "g".into(), tag: "v1.0.0-beta.1".into(), ..Default::default() };
+        let rels = vec![tools_release("llvm-mirror-23.1.3"), tagged_release("v1.0.0-beta.2", true), tagged_release("v1.0.0-beta.1", true)];
+        assert_eq!(super::offered_update(&g, None, &rels).as_deref(), Some("v1.0.0-beta.2"));
+    }
+
+    #[test]
+    fn a_tools_only_prerelease_never_offers_an_older_release() {
+        let g = super::Installed { id: "g".into(), tag: "v1.0.0-beta.2".into(), ..Default::default() };
+        let rels = vec![tools_release("llvm-mirror-23.1.3"), tagged_release("v1.0.0-beta.2", true), tagged_release("v1.0.0-beta.1", true)];
+        assert_eq!(super::offered_update(&g, None, &rels), None);
+    }
+
+    #[test]
+    fn news_marks_a_release_installed_without_its_v_as_installed() {
+        let g = super::Installed { id: "g".into(), tag: "1.0.0".into(), ..Default::default() };
+        assert!(super::news_item(&g, &tagged_release("v1.0.0", false)).have);
+    }
+
+    #[test]
+    fn the_installed_release_is_found_when_its_tag_lacks_the_v() {
+        let rels = vec![tagged_release("v1.1.0", false), tagged_release("v1.0.0", false)];
+        assert_eq!(super::release_on(&rels, "1.0.0").map(|r| r.tag_name.as_str()), Some("v1.0.0"));
+    }
+
+    #[test]
+    fn a_taken_down_release_isnt_replaced_by_the_one_installed_without_its_v() {
+        let fresh = vec![tagged_release("v1.0.0", false)];
+        assert!(super::replacement(&fresh, false, "1.0.0", |_| true).is_none());
+    }
+
+    #[test]
+    fn reinstalling_the_version_installed_without_its_v_keeps_it_unpinned() {
+        assert!(!super::picked_by_player("v1.0.0", "v2.0.0", false, None, ("1.0.0", false)));
+    }
+
+    #[test]
+    fn a_tag_without_its_v_is_saved_as_the_release_spells_it() {
+        let d = std::env::temp_dir().join(format!("rl-exact-tag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let mut g = Installed { id: "g".into(), repo: "a/b".into(), tag: "1.0.0".into(), ..Default::default() };
+        let mut lib = Library::default();
+        lib.put("g", g.clone());
+        let st = app_in(&d, lib);
+        let tag = super::exact_tag(&[tagged_release("v1.0.0", false)], &g.tag).unwrap();
+        super::keep_tag(&st, &mut g, tag);
+        assert_eq!(st.lib.lock().unwrap().installed["g"].tag, "v1.0.0");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_tag_spelled_like_its_release_isnt_rewritten() {
+        assert_eq!(super::exact_tag(&[tagged_release("v1.0.0", false)], "v1.0.0"), None);
+    }
+
+    #[test]
+    fn a_game_set_up_on_a_tag_without_its_v_isnt_set_up_again_after_the_rewrite() {
+        let (d, game) = take_pick_dir("retag");
+        let copy = d.join("My Games/Combo");
+        std::fs::create_dir_all(&copy).unwrap();
+        let mut p: crate::profile::Profile = serde_json::from_value(serde_json::json!({
+            "format": 1,
+            "game": { "kind": "iso_or_folder", "label": "Your Combo dump" },
+            "prepare": { "program": ["builder.sh"], "args": ["--game={game}"] },
+            "start": { "program": ["play.sh"] }
+        }))
+        .unwrap();
+        p.lift_game();
+        let mut g = Installed { id: "combo".into(), repo: "a/b".into(), path: game, tag: "1.0.0".into(), set_up: "1.0.0".into(), ..Default::default() };
+        g.setup_inputs.insert("game".into(), copy);
+        let mut lib = Library::default();
+        lib.put("combo", g.clone());
+        let st = app_in(&d, lib);
+        super::keep_tag(&st, &mut g, "v1.0.0".into());
+        let saved = st.lib.lock().unwrap().installed["combo"].clone();
+        assert_eq!((saved.tag.as_str(), saved.set_up.as_str()), ("v1.0.0", "v1.0.0"));
+        let rows = crate::inputs::rows(&p, &saved, &d).unwrap();
+        let facts = crate::setup_state::Facts { profile: &p, game: &saved, rows: &rows, set_up: &saved.set_up, cut: false, own_program: false, skipped: false };
+        let status = crate::setup_state::of(&facts);
+        assert!(status.ready, "{status:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_rewrite_reaches_every_field_naming_the_same_release() {
+        let mut g = Installed { tag: "1.0.0".into(), prev_tag: "1.0.0".into(), ..Default::default() };
+        g.games.insert("one".into(), crate::games::Played { set_up: "1.0.0".into(), ..Default::default() });
+        super::retag(&mut g, "1.0.0", "v1.0.0");
+        assert_eq!((g.prev_tag.as_str(), g.games["one"].set_up.as_str()), ("v1.0.0", "v1.0.0"));
     }
 
     #[test]
@@ -10363,6 +12364,59 @@ mod tests {
         assert_eq!(offered_update(&pinned, Some(&entry), &rels), None);
         // No checked release in the list: the newest one.
         assert_eq!(offered_update(&g, Some(&serde_json::json!({ "id": "g" })), &rels).as_deref(), Some("v3"));
+    }
+
+    #[test]
+    fn linux_and_mac_builds_can_come_from_their_own_release() {
+        use super::catalog_tag_for;
+        let entry = serde_json::json!({ "id": "g", "tag": "v1.0.2", "linux_tag": "v0.5.0-ports-preview.3", "macos_tag": " " });
+        assert_eq!(catalog_tag_for(&entry, "linux").as_deref(), Some("v0.5.0-ports-preview.3"));
+        // An empty own tag falls back to the checked release.
+        assert_eq!(catalog_tag_for(&entry, "macos").as_deref(), Some("v1.0.2"));
+        // Windows (and Proton on Linux) always use the checked release.
+        assert_eq!(catalog_tag_for(&entry, "windows").as_deref(), Some("v1.0.2"));
+        assert_eq!(catalog_tag_for(&serde_json::json!({ "id": "g" }), "linux"), None);
+    }
+
+    // #773 follow-up: the Updates tab marks as checked the release the badge offers from, so on
+    // Linux and Mac that's the system's own tag, and Windows' for a game played through Proton.
+    #[test]
+    fn the_updates_tab_marks_this_systems_own_release_as_checked() {
+        use super::{checked_tag, Installed};
+        let entry = serde_json::json!({ "id": "g", "tag": "v1.0.2", "linux_tag": "v0.5.0-ports-preview.3", "macos_tag": "v0.5.0-mac.1" });
+        let g = Installed { id: "g".into(), tag: "v0.4.0".into(), ..Default::default() };
+        let mine = match crate::assets::os_now() {
+            "linux" => "v0.5.0-ports-preview.3",
+            "macos" => "v0.5.0-mac.1",
+            _ => "v1.0.2",
+        };
+        assert_eq!(checked_tag(&g, Some(&entry)).as_deref(), Some(mine));
+        let proton = Installed { proton: true, ..g.clone() };
+        assert_eq!(checked_tag(&proton, Some(&entry)).as_deref(), Some("v1.0.2"));
+        assert_eq!(checked_tag(&g, None), None);
+    }
+
+    // #773 follow-up: a Linux install is offered the Linux release, not the newer Windows one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_install_is_offered_its_own_release() {
+        use super::{offered_update, Installed, Release};
+        let rel = |tag: &str, files: &[&str]| -> Release {
+            serde_json::from_value(serde_json::json!({ "tag_name": tag, "published_at": "2026-11-01T00:00:00Z",
+                "assets": files.iter().map(|f| serde_json::json!({ "name": f, "browser_download_url": format!("https://github.com/a/b/releases/download/{tag}/{f}"), "size": 10 })).collect::<Vec<_>>() })).unwrap()
+        };
+        // Newest first: the Windows release, the Linux port's own preview, and the installed preview.
+        let ports = ["game-linux-x64.tar.gz", "game-macos-arm64.zip"];
+        let rels = vec![rel("v1.0.2", &["game-windows-x64.zip"]), rel("v0.5.0-ports-preview.3", &ports), rel("v0.5.0-ports-preview.2", &ports)];
+        let entry = serde_json::json!({ "id": "g", "tag": "v1.0.2", "linux_tag": "v0.5.0-ports-preview.3" });
+        let g = Installed { id: "g".into(), tag: "v0.5.0-ports-preview.2".into(), ..Default::default() };
+        assert_eq!(offered_update(&g, Some(&entry), &rels).as_deref(), Some("v0.5.0-ports-preview.3"));
+        // Already on the Linux release: nothing, though the Windows release is newer.
+        let on = Installed { tag: "v0.5.0-ports-preview.3".into(), ..g.clone() };
+        assert_eq!(offered_update(&on, Some(&entry), &rels), None);
+        // Played through Proton: the Windows release.
+        let proton = Installed { proton: true, ..on.clone() };
+        assert_eq!(offered_update(&proton, Some(&entry), &rels).as_deref(), Some("v1.0.2"));
     }
 
     // Longshot (#393): the store let out v3.0.0, the newest release is a nightly.
@@ -10581,6 +12635,39 @@ mod tests {
     }
 
     #[test]
+    fn a_release_candidate_is_newer_than_a_later_numbered_beta() {
+        assert!(!super::older_version("v2.0.0-rc.1", "v2.0.0-beta.5"));
+        assert!(super::older_version("v2.0.0-beta.5", "v2.0.0-rc.1"));
+    }
+
+    #[test]
+    fn a_preview_is_newer_than_an_alpha() {
+        assert!(super::older_version("1.0.0-alpha.1", "1.0.0-preview.2"));
+    }
+
+    #[test]
+    fn a_pre_is_newer_than_a_beta() {
+        assert!(super::older_version("1.0.0-beta.3", "1.0.0-pre.1"));
+    }
+
+    #[test]
+    fn a_nightly_is_older_than_an_alpha() {
+        assert!(super::older_version("1.0.0-nightly.5", "1.0.0-alpha.1"));
+    }
+
+    #[test]
+    fn an_unknown_label_sits_between_alpha_and_rc() {
+        assert!(super::older_version("1.0.0-alpha.1", "1.0.0-foo.1"));
+        assert!(super::older_version("1.0.0-foo.1", "1.0.0-rc.1"));
+    }
+
+    #[test]
+    fn a_fourth_version_part_counts() {
+        assert!(super::older_version("1.2.3.4", "1.2.3.5"));
+        assert!(!super::older_version("1.2.3.5", "1.2.3.4"));
+    }
+
+    #[test]
     fn the_players_copy_moves_out_before_uninstall() {
         let d = std::env::temp_dir().join(format!("rl-keep-{}", std::process::id()));
         let game = d.join("pokemon-platinum");
@@ -10702,6 +12789,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A ROM picked in a .rar is unpacked beside it and the file inside is used, as for a .7z or
+    /// .zip. Free tools can't make a .rar, so the sample is the unrar crate's own test archive
+    /// (data/version.rar from unrar 0.5.8, MIT or Apache-2.0): one 11-byte file named VERSION.
+    #[test]
+    fn take_pick_unpacks_a_rom_picked_in_a_rar() {
+        let (d, game) = take_pick_dir("rar");
+        let st = app_in(&d, Library::default());
+        let packed = d.join("My Games/Game (USA).rar");
+        std::fs::create_dir_all(packed.parent().unwrap()).unwrap();
+        std::fs::write(&packed, include_bytes!("../testdata/version.rar")).unwrap();
+        let mut p: crate::profile::Profile = serde_json::from_value(serde_json::json!({ "format": 1, "game": { "kind": "file", "label": "Your ROM" }, "start": { "program": ["g"] } })).unwrap();
+        p.lift_game();
+        let g = Installed { path: game, ..Default::default() };
+        let rom = super::take_pick(&st, &p, p.main_input().unwrap(), &g, packed).unwrap();
+        assert_eq!(rom, d.join("My Games/Game (USA)/VERSION"));
+        assert_eq!(std::fs::read(&rom).unwrap().len(), 11);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn a_file_with_no_rules_only_has_to_be_there() {
         let (d, game) = take_pick_dir("dlc");
@@ -10714,6 +12820,30 @@ mod tests {
         let i = p.inputs.iter().find(|i| i.id == "dlc").unwrap();
         assert_eq!(super::take_pick(&st, &p, i, &g, dlc.clone()).unwrap(), dlc);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_window_hears_where_an_unreadable_game_list_was_set_aside() {
+        let d = std::env::temp_dir().join(format!("rl-state-aside-{}", std::process::id()));
+        let aside = d.join("library.unreadable-2026-11-29-101500.json");
+        let lib = Library { set_aside_to: Some(aside.clone()), ..Default::default() };
+        let state = super::state_of(&app_in(&d, lib));
+        assert_eq!(state["libraryUnread"], serde_json::json!({ "kept": true, "file": aside }));
+    }
+
+    #[test]
+    fn the_window_hears_when_an_unreadable_game_list_was_left_in_place() {
+        let d = std::env::temp_dir().join(format!("rl-state-unread-{}", std::process::id()));
+        let lib = Library { unread: true, ..Default::default() };
+        let state = super::state_of(&app_in(&d, lib));
+        assert_eq!(state["libraryUnread"], serde_json::json!({ "kept": false, "file": d.join("library.json") }));
+    }
+
+    #[test]
+    fn a_game_list_that_read_brings_no_notice() {
+        let d = std::env::temp_dir().join(format!("rl-state-read-{}", std::process::id()));
+        let state = super::state_of(&app_in(&d, Library::default()));
+        assert!(state["libraryUnread"].is_null());
     }
 
     #[test]
@@ -10733,7 +12863,7 @@ mod tests {
         let mut g = Installed { id: "combo".into(), path: game, tag: "v1".into(), set_up: "v1".into(), ..Default::default() };
         g.setup_inputs.insert("game".into(), copy);
         let rows = crate::inputs::rows(&p, &g, &d).unwrap();
-        let facts = crate::setup_state::Facts { profile: &p, game: &g, rows: &rows, set_up: &g.set_up, own_program: false, skipped: false };
+        let facts = crate::setup_state::Facts { profile: &p, game: &g, rows: &rows, set_up: &g.set_up, cut: false, own_program: false, skipped: false };
         let status = crate::setup_state::of(&facts);
         assert!(status.ready, "{status:?}");
         let _ = std::fs::remove_dir_all(&d);
@@ -10891,14 +13021,16 @@ mod tests {
         };
         let sms = gc("Super Mario Sunshine (USA).iso", b"GMSE01");
         let ps2 = { let p = d.join("Some PS2 Game.iso"); std::fs::write(&p, vec![0u8; 0x400]).unwrap(); roms::RomFile { path: p, system: "ps2".into(), title: "Some PS2 Game".into(), region: "US".into(), size: 0x400 } };
-        let cat = json!({ "apps": [{ "id": "dusklight", "name": "Dusklight", "game": "The Legend of Zelda: Twilight Princess", "origin": "gamecube", "repo": "TwilitRealm/dusklight" }] });
+        // The release's own file, as the catalog carries it (its disc IDs are what tells games apart).
+        let own = json!({ "format": 1, "game": { "kind": "iso", "label": "Your Twilight Princess disc image", "check": { "ids": ["GZ2E", "GZ2P", "GZ2J", "RZDE", "RZDP", "RZDJ"] } }, "start": { "program": ["dusklight.exe"], "args": ["--dvd", "{game}"] } });
+        let cat = json!({ "apps": [{ "id": "dusklight", "name": "Dusklight", "game": "The Legend of Zelda: Twilight Princess", "origin": "gamecube", "repo": "TwilitRealm/dusklight", "tag": "v1", "launcher": own, "launcher_from": "release" }] });
         let dirs = HashMap::new();
         assert!(copies_for(&cat, &[sms.clone(), ps2.clone()], &dirs).is_empty());
         // Its own disc, under any name, is.
         let tp = gc("disc1.iso", b"GZ2E01");
         assert_eq!(copies_for(&cat, &[sms, ps2, tp.clone()], &dirs).get("dusklight").map(|r| r.path.clone()), Some(tp.path.clone()));
         // And picking Sunshine for it is refused.
-        let need = profile::find(Path::new(""), "TwilitRealm/dusklight", &cat["apps"][0]).and_then(|p| p.main_copy()).unwrap();
+        let need = profile::find(Path::new(""), "", &cat["apps"][0]).and_then(|p| p.main_copy()).unwrap();
         assert!(profile::check_copy(&need, &d.join("Super Mario Sunshine (USA).iso")).unwrap_err().contains("GMSE01"));
         assert!(profile::check_copy(&need, &tp.path).is_ok());
         // Checks that can't tell games apart: a common file, or nothing but "a disc image".
@@ -10908,6 +13040,104 @@ mod tests {
         let own: profile::GameCopy = serde_json::from_value(json!({ "kind": "folder", "label": "x", "check": { "file": "SLUS_203.12" } })).unwrap();
         assert!(own.identifies_by_contents());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A game in `<d>/game` whose logs folder holds `game.log` with `log` in it, and that printed
+    /// `printed` while it ran. The app's own folder is `d`.
+    fn game_with_logs(d: &Path, log: &str, printed: &str) -> App {
+        let _ = std::fs::remove_dir_all(d);
+        std::fs::create_dir_all(d.join("game/logs")).unwrap();
+        std::fs::write(d.join("game/logs/game.log"), log).unwrap();
+        let output = game_output_path(d, "g");
+        std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+        std::fs::write(&output, printed).unwrap();
+        let mut lib = Library::default();
+        lib.installed.insert("g".into(), Installed { id: "g".into(), path: d.join("game"), local: true, ..Default::default() });
+        app_in(d, lib)
+    }
+
+    fn a_minute_ago() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() - 60
+    }
+
+    #[test]
+    fn a_game_log_of_blank_lines_doesnt_hide_what_the_game_printed() {
+        let d = std::env::temp_dir().join(format!("rl-blank-log-{}", std::process::id()));
+        let st = game_with_logs(&d, "\r\n\r\n", "fatal: missing rom\n");
+        let got = recent_log_path(&st, "g", a_minute_ago());
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(got, Some(game_output_path(&d, "g")));
+    }
+
+    #[test]
+    fn a_game_log_of_a_byte_order_mark_alone_doesnt_hide_what_the_game_printed() {
+        let d = std::env::temp_dir().join(format!("rl-bom-log-{}", std::process::id()));
+        let st = game_with_logs(&d, "\u{feff}", "fatal: missing rom\n");
+        let got = recent_log_path(&st, "g", a_minute_ago());
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(got, Some(game_output_path(&d, "g")));
+    }
+
+    #[test]
+    fn a_log_that_ends_in_blank_lines_still_shows_its_text() {
+        let d = std::env::temp_dir().join(format!("rl-trailing-blank-log-{}", std::process::id()));
+        let st = game_with_logs(&d, &format!("loading level 3\nerror: out of memory\n{}", "\r\n".repeat(100)), "fatal: missing rom\n");
+        let got = recent_log_of(&st, "g", a_minute_ago());
+        let _ = std::fs::remove_dir_all(&d);
+        let (path, tail) = got.unwrap();
+        assert_eq!(PathBuf::from(path), d.join("game/logs/game.log"));
+        assert_eq!(tail, "loading level 3\nerror: out of memory");
+    }
+
+    #[test]
+    fn a_log_padded_with_nuls_past_64_kb_still_shows_its_text() {
+        let d = std::env::temp_dir().join(format!("rl-padded-log-{}", std::process::id()));
+        let st = game_with_logs(&d, &format!("loading level 3\nerror: out of memory\n{}", "\0".repeat(200 * 1024)), "fatal: missing rom\n");
+        let got = recent_log_of(&st, "g", a_minute_ago());
+        let _ = std::fs::remove_dir_all(&d);
+        let (path, tail) = got.unwrap();
+        assert_eq!(PathBuf::from(path), d.join("game/logs/game.log"));
+        assert_eq!(tail, "loading level 3\nerror: out of memory");
+    }
+
+    #[test]
+    fn a_big_log_of_nuls_alone_doesnt_hide_what_the_game_printed() {
+        let d = std::env::temp_dir().join(format!("rl-nul-log-{}", std::process::id()));
+        let st = game_with_logs(&d, &"\0".repeat(200 * 1024), "fatal: missing rom\n");
+        let got = recent_log_path(&st, "g", a_minute_ago());
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(got, Some(game_output_path(&d, "g")));
+    }
+
+    #[test]
+    fn a_big_log_shows_whole_lines_from_its_end() {
+        let d = std::env::temp_dir().join(format!("rl-big-log-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("big.log");
+        std::fs::write(&p, (0..20_000).map(|i| format!("line {i}\n")).collect::<String>()).unwrap();
+        let end = String::from_utf8(log_end(&p)).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(end.len() <= 64 * 1024);
+        assert!(end.starts_with("line "), "{:?}", &end[..20]);
+        assert!(end.ends_with("line 19999"));
+    }
+
+    #[test]
+    fn an_empty_game_log_doesnt_hide_what_the_game_printed() {
+        let d = std::env::temp_dir().join(format!("rl-empty-log-{}", std::process::id()));
+        let st = game_with_logs(&d, "", "fatal: missing rom\n");
+        let got = recent_log_path(&st, "g", a_minute_ago());
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(got, Some(game_output_path(&d, "g")));
+    }
+
+    #[test]
+    fn a_game_log_with_lines_in_it_is_still_the_crash_log() {
+        let d = std::env::temp_dir().join(format!("rl-full-log-{}", std::process::id()));
+        let st = game_with_logs(&d, "loading level 3\nerror: out of memory\n", "fatal: missing rom\n");
+        let got = recent_log_path(&st, "g", a_minute_ago());
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(got, Some(d.join("game/logs/game.log")));
     }
 
     pub(crate) fn app_in(dir: &Path, lib: Library) -> App {
@@ -10921,10 +13151,104 @@ mod tests {
             started: Mutex::default(),
             download_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             moving: Mutex::default(),
+            uninstalling: Mutex::default(),
             overlay_open: AtomicBool::new(false),
             looked: Mutex::new(HashSet::new()),
             headless: AtomicBool::new(false),
         }
+    }
+
+    // A library with one game, `g`, kept in its own folder (a local build: uninstalling it only
+    // takes it out of the Library, so these tests delete nothing of the player's).
+    fn one_game(name: &str) -> (PathBuf, App) {
+        let d = std::env::temp_dir().join(format!("rl-uninstalling-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("g")).unwrap();
+        let mut lib = Library::default();
+        lib.installed.insert("g".into(), Installed { id: "g".into(), name: "G".into(), path: d.join("g"), local: true, ..Default::default() });
+        let st = app_in(&d, lib);
+        (d, st)
+    }
+
+    // A shortcut straight to the game starts it the way Play does: the project's command while
+    // Easy Setup sets it up, the game's own program once the player sets it up themselves.
+    #[test]
+    fn a_shortcut_starts_a_game_set_up_by_you_like_play() {
+        let d = std::env::temp_dir().join(format!("rl-direct-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let game = d.join("g");
+        std::fs::create_dir_all(&game).unwrap();
+        let (theirs, mine) = if cfg!(windows) { ("theirs.exe", "mine.exe") } else { ("theirs", "mine") };
+        for p in [theirs, mine] {
+            std::fs::write(game.join(p), b"MZ").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(game.join(p), std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        std::fs::write(game.join("recomplauncher.json"), serde_json::json!({ "format": 1, "start": { "program": [theirs], "args": ["--fast"] } }).to_string()).unwrap();
+        // Its program already settled by this version's rules, like any game the player set up.
+        let g = Installed { id: "g".into(), name: "G".into(), path: game.clone(), exe: Some(PathBuf::from(mine)), args: "--windowed".into(), setup_checked: true, exe_rules: install::EXE_RULES, ..Default::default() };
+        let mut lib = Library::default();
+        lib.installed.insert("g".into(), g.clone());
+        let st = app_in(&d, lib);
+        let (exe, args) = direct_start(&st, "g", &g).unwrap();
+        assert_eq!((exe.file_name().unwrap().to_string_lossy().into_owned(), args), (theirs.to_string(), vec!["--fast".to_string(), "--windowed".to_string()]));
+        // Skip Easy Setup: the game's own program and the player's launch options, nothing of the profile.
+        st.lib.lock().unwrap().installed.get_mut("g").unwrap().mode = library::SetupMode::Own;
+        let own = st.lib.lock().unwrap().installed["g"].clone();
+        let (exe, args) = direct_start(&st, "g", &own).unwrap();
+        assert_eq!((exe.file_name().unwrap().to_string_lossy().into_owned(), args), (mine.to_string(), vec!["--windowed".to_string()]));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn refusal(r: Res<Value>) -> String {
+        match r {
+            Err(Error::Msg(m)) => m,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_second_uninstall_is_refused_while_the_first_one_runs() {
+        let (d, st) = one_game("second");
+        let _first = start_uninstalling(&st, "g").unwrap();
+        assert_eq!(refusal(uninstall_game(&st, "g".into(), true, None)), UNINSTALLING);
+        assert!(st.lib.lock().unwrap().installed.contains_key("g"), "the refused one left it alone");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_game_is_free_again_after_an_uninstall() {
+        let (d, st) = one_game("done");
+        uninstall_game(&st, "g".into(), true, None).unwrap();
+        assert!(!st.lib.lock().unwrap().installed.contains_key("g"));
+        assert!(st.uninstalling.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_game_is_free_again_after_an_uninstall_that_failed() {
+        let (d, st) = one_game("failed");
+        st.moving.lock().unwrap().insert("g".into());
+        assert_eq!(refusal(uninstall_game(&st, "g".into(), true, None)), MOVING);
+        assert!(st.uninstalling.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_game_being_uninstalled_cant_be_started_installed_or_moved() {
+        let (d, st) = one_game("busy");
+        assert_eq!(files_busy(&st, "g"), None);
+        let going = start_uninstalling(&st, "g").unwrap();
+        assert_eq!(files_busy(&st, "g"), Some(UNINSTALLING));
+        // One game of several shares the recomp's folder.
+        assert_eq!(files_busy(&st, "g--first"), Some(UNINSTALLING));
+        assert_eq!(files_busy(&st, "other"), None);
+        drop(going);
+        assert_eq!(files_busy(&st, "g"), None);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     // A player who deleted their copy after the build is still set up when the step kept what it
@@ -10954,6 +13278,38 @@ mod tests {
         app.lib.lock().unwrap().installed.get_mut("hookshot").unwrap().set_up.clear();
         assert!(new_prepare_options(&app, "hookshot").is_empty());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // A Windows build played through Proton gets its Windows setup options, whatever the PC runs.
+    fn windows_only_required_option() -> profile::Prepare {
+        let option = json!({ "id": "dx", "label": "DirectX shaders", "os": ["windows"], "required": true, "args": ["--dx"] });
+        serde_json::from_value(json!({ "program": ["prepare.exe"], "options": [option] })).unwrap()
+    }
+
+    #[test]
+    fn a_proton_game_gets_its_windows_only_required_option() {
+        let d = std::env::temp_dir().join(format!("rl-proton-opts-{}", std::process::id()));
+        let pr = windows_only_required_option();
+        let g = Installed { id: "g".into(), proton: true, ..Default::default() };
+        let shown = prepare_options_here(&d, &pr, &g);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0]["id"], "dx");
+        assert_eq!(shown[0]["required"], true);
+        assert_eq!(prepare_extra(&d, &pr, &g), vec!["--dx".to_string()]);
+        let unticked = Installed { prepare_opts: BTreeMap::from([("dx".to_string(), false)]), ..g.clone() };
+        assert!(required_ticked(&d, &pr, &unticked).is_err());
+    }
+
+    #[test]
+    fn a_native_game_gets_a_windows_only_option_only_on_windows() {
+        let d = std::env::temp_dir().join(format!("rl-native-opts-{}", std::process::id()));
+        let pr = windows_only_required_option();
+        let g = Installed { id: "g".into(), prepare_opts: BTreeMap::from([("dx".to_string(), false)]), ..Default::default() };
+        // A native build plays on the PC's own system: on Linux or a Mac there's no Windows option.
+        let on_windows = assets::os_now() == "windows";
+        assert_eq!(prepare_options_here(&d, &pr, &g).len(), usize::from(on_windows));
+        assert_eq!(prepare_extra(&d, &pr, &Installed { prepare_opts: BTreeMap::new(), ..g.clone() }).is_empty(), !on_windows);
+        assert_eq!(required_ticked(&d, &pr, &g).is_err(), on_windows);
     }
 
     // With one worker, the other task can only run while `block_here` waits if the worker is handed
@@ -11231,6 +13587,25 @@ mod tests {
     }
 
     #[test]
+    fn a_file_swapped_on_github_is_downloaded_again_only_when_its_checksum_changed() {
+        let a = |n: &str, d: Option<&str>| assets::Asset { name: n.into(), size: 1, digest: d.map(|d| format!("sha256:{d}")), browser_download_url: String::new(), url: None };
+        let rel = |t: &str, files: Vec<assets::Asset>| serde_json::from_value::<Release>(json!({"tag_name": t, "assets": files})).unwrap();
+        let (old_sha, new_sha) = ("a".repeat(64), "b".repeat(64));
+        let old = a("foxhound-windows-x64.zip", Some(&old_sha));
+        // Replaced under the same name: the new file, with its new checksum.
+        let fresh = [rel("v0.8.3", vec![a("foxhound-windows-x64.zip", Some(&new_sha))])];
+        assert_eq!(swapped_file(&fresh, "v0.8.3", &old).and_then(|x| x.digest), Some(format!("sha256:{new_sha}")));
+        // Same checksum: a bad download, not a swapped file, so nothing to try again.
+        let same = [rel("v0.8.3", vec![a("foxhound-windows-x64.zip", Some(&old_sha.to_uppercase()))])];
+        assert!(swapped_file(&same, "v0.8.3", &old).is_none());
+        // No checksum on GitHub's side, another release, or another file: nothing.
+        assert!(swapped_file(&[rel("v0.8.3", vec![a("foxhound-windows-x64.zip", None)])], "v0.8.3", &old).is_none());
+        assert!(swapped_file(&[rel("v0.8.4", vec![a("foxhound-windows-x64.zip", Some(&new_sha))])], "v0.8.3", &old).is_none());
+        assert!(swapped_file(&[rel("v0.8.3", vec![a("foxhound-linux.tar.gz", Some(&new_sha))])], "v0.8.3", &old).is_none());
+        assert!(swapped_file(&[], "v0.8.3", &old).is_none());
+    }
+
+    #[test]
     fn a_release_file_says_which_system_it_is_for() {
         let a = |n: &str| assets::Asset { name: n.into(), size: 1, digest: None, browser_download_url: String::new(), url: None };
         let rel = [a("Game-windows-x64.zip"), a("Game-linux-x86_64.tar.gz"), a("Game-macOS.zip"), a("SHA256SUMS")];
@@ -11248,6 +13623,17 @@ mod tests {
     }
 
     #[test]
+    fn android_launcher_updates_use_only_the_apk_entry() {
+        let feed = json!({"version":"2.0", "url":"https://example.com/windows.exe", "min":"2.0", "linux":{"url":"https://example.com/linux.AppImage"}});
+        assert!(launcher_platform_entry(&feed, "android", "arm64").is_none());
+        let feed = json!({"version":"2.0", "url":"https://example.com/windows.exe", "min":"2.0", "android":{"url":"https://example.com/app.apk", "version":"1.5"}});
+        let apk = launcher_platform_entry(&feed, "android", "arm64").unwrap();
+        assert_eq!(apk["url"], "https://example.com/app.apk");
+        assert_eq!(apk["version"], "1.5");
+        assert!(apk.get("min").is_none());
+    }
+
+    #[test]
     fn launcher_update_downloads_only_from_trusted_places() {
         let base = "http://127.0.0.1:8787/api";
         for ok in ["https://github.com/o/r/releases/download/v1/a.exe", "https://recomplauncher.com/launcher/a.exe", "http://127.0.0.1:8787/api/launcher/a.exe"] {
@@ -11256,6 +13642,25 @@ mod tests {
         for bad in ["http://github.com/a.exe", "https://github.com.evil.example/a.exe", "https://name@github.com/a.exe", "https://github.com/a.exe#x", "http://127.0.0.1:8787/api-evil/a.exe", "not a url"] {
             assert!(!trusted_update_url(bad, base), "{bad}");
         }
+    }
+
+    // These answer "opened" to the update window, which then closes; an install in place doesn't.
+    #[test]
+    fn launcher_update_hands_off_to_the_browser_when_it_cant_install() {
+        let (exe, dmg, page) = ("https://github.com/o/r/a.exe", "https://github.com/o/r/a.dmg", "https://recomplauncher.com/download");
+        assert_eq!(update_handoff("linux", false, exe, true, page), Some(page));
+        assert_eq!(update_handoff("windows", false, "", false, page), Some(page));
+        assert_eq!(update_handoff("windows", false, exe, false, page), Some(page));
+        assert_eq!(update_handoff("macos", false, dmg, true, page), Some(dmg));
+        assert_eq!(update_handoff("macos", false, dmg, false, page), Some(page));
+        assert_eq!(update_handoff("macos", true, exe, true, page), Some(exe));
+    }
+
+    #[test]
+    fn launcher_update_installs_in_place_when_it_can() {
+        let page = "https://recomplauncher.com/download";
+        assert_eq!(update_handoff("windows", false, "https://github.com/o/r/a.exe", true, page), None);
+        assert_eq!(update_handoff("macos", true, "https://github.com/o/r/a.dmg", true, page), None);
     }
 
     #[test]
@@ -11312,7 +13717,7 @@ mod tests {
         img[rec + 32] = name.len() as u8;
         img[rec + 33..rec + 33 + name.len()].copy_from_slice(name);
         std::fs::write(&iso, &img).unwrap();
-        let cat = json!({"apps": [{"id": "streetball", "name": "Streetball Revival", "game": "NBA Street Vol. 2", "repo": "luckvj/streetball-revival"}]});
+        let cat = json!({"apps": [{"id": "streetball", "name": "Streetball Revival", "game": "NBA Street Vol. 2", "repo": "luckvj/streetball-revival", "tag": "v1", "launcher_from": "release", "launcher": serde_json::from_str::<Value>(include_str!("../../docs/examples/streetball.json")).unwrap()}]});
         let found = vec![roms::RomFile { path: iso.clone(), system: "ps2".into(), title: "backup-07".into(), region: String::new(), size: img.len() as u64 }];
         let got = copies_for(&cat, &found, &HashMap::new());
         assert_eq!(got.get("streetball").map(|r| r.path.clone()), Some(iso));
@@ -11333,11 +13738,168 @@ mod tests {
         assert_eq!(with.len(), 6);
     }
 
+    fn fresh_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rl-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// An unpacked AppImage like mkw-recomp's: AppRun, the program beside it, and lib/.
+    fn unpacked_appimage(name: &str) -> PathBuf {
+        let d = fresh_dir(name);
+        std::fs::write(d.join("AppRun"), "#!/bin/sh\n").unwrap();
+        std::fs::write(d.join("mkw"), "").unwrap();
+        std::fs::create_dir_all(d.join("lib")).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_program_named_inside_an_unpacked_appimage_gets_its_libraries() {
+        let d = unpacked_appimage("appimage-libs-program");
+        let libs = appimage_libs(&d.join("mkw"), &d, None).unwrap();
+        assert_eq!(std::env::split_paths(&libs).collect::<Vec<_>>(), [d.join("lib")]);
+    }
+
+    #[test]
+    fn the_pcs_own_library_folders_come_after_the_appimages() {
+        let d = unpacked_appimage("appimage-libs-pc");
+        let libs = appimage_libs(&d.join("mkw"), &d, Some("/opt/mine/lib".into())).unwrap();
+        assert_eq!(std::env::split_paths(&libs).collect::<Vec<_>>(), [d.join("lib"), PathBuf::from("/opt/mine/lib")]);
+    }
+
+    #[test]
+    fn an_appimages_apprun_sets_its_own_libraries() {
+        let d = unpacked_appimage("appimage-libs-apprun");
+        assert!(appimage_libs(&d.join("AppRun"), &d, None).is_none());
+    }
+
+    #[test]
+    fn a_program_in_a_plain_folder_gets_no_libraries_added() {
+        let d = fresh_dir("appimage-libs-plain");
+        std::fs::write(d.join("game"), "").unwrap();
+        std::fs::create_dir_all(d.join("lib")).unwrap();
+        assert!(appimage_libs(&d.join("game"), &d, None).is_none());
+    }
+
+    fn var(vars: &[(&str, std::ffi::OsString)], k: &str) -> Option<PathBuf> {
+        vars.iter().find(|(name, _)| *name == k).map(|(_, v)| PathBuf::from(v))
+    }
+
+    #[test]
+    fn an_unpacked_appimages_apprun_gets_appdir_owd_and_argv0() {
+        let d = unpacked_appimage("appimage-vars-apprun");
+        let vars = appimage_vars(&d.join("AppRun"), &d, None);
+        assert_eq!(var(&vars, "APPDIR"), Some(d.clone()));
+        assert_eq!(var(&vars, "OWD"), Some(d.clone()));
+        assert_eq!(var(&vars, "ARGV0"), Some(d.join("AppRun")));
+    }
+
+    #[test]
+    fn a_program_named_inside_an_unpacked_appimage_gets_its_appdir() {
+        let d = unpacked_appimage("appimage-vars-program");
+        std::fs::create_dir_all(d.join("usr/bin")).unwrap();
+        std::fs::write(d.join("usr/bin/game"), "").unwrap();
+        let vars = appimage_vars(&d.join("usr/bin/game"), &d, None);
+        assert_eq!(var(&vars, "APPDIR"), Some(d.clone()));
+        assert_eq!(var(&vars, "OWD"), Some(d.join("usr/bin")));
+        assert!(var(&vars, "ARGV0").is_none());
+    }
+
+    #[test]
+    fn a_program_in_a_plain_folder_gets_nothing_of_an_appimage() {
+        let d = fresh_dir("appimage-vars-plain");
+        std::fs::write(d.join("game"), "").unwrap();
+        assert!(appimage_vars(&d.join("game"), &d, None).is_empty());
+    }
+
     #[test]
     fn a_build_from_what_was_kept_that_fails_asks_for_the_copy_in_a_sentence_of_its_own() {
-        let said = "Its setup step stopped with code 3: nothing kept";
-        assert_eq!(kept_failed(said), "Its setup step stopped with code 3: nothing kept. Choose your copy of the game to build it from that.");
-        assert_eq!(kept_failed("It stopped. "), "It stopped. Choose your copy of the game to build it from that.");
+        let said = "Its setup step stopped with code 3.\nnothing kept";
+        assert_eq!(kept_failed(said), "Its setup step stopped with code 3. You can also choose your copy of the game to build it from that.\nnothing kept");
+        assert_eq!(kept_failed("It stopped. "), "It stopped. You can also choose your copy of the game to build it from that.");
+    }
+
+    #[test]
+    fn a_failed_setup_step_shows_the_launchers_line_then_what_it_printed_last() {
+        let said = step_failed("1", "Missing: vulkan\nsudo apt install libvulkan-dev");
+        assert_eq!(said, "Its setup step stopped with code 1.\nMissing: vulkan\nsudo apt install libvulkan-dev");
+    }
+
+    #[test]
+    fn a_setup_step_that_printed_nothing_shows_only_its_code() {
+        assert_eq!(step_failed("2", ""), "Its setup step stopped with code 2.");
+    }
+
+    #[test]
+    fn a_setup_step_keeps_only_its_last_lines() {
+        let mut said = LastSaid::default();
+        for i in 0..SAID_LINES + 5 {
+            said.push(&format!("line {i}"));
+        }
+        let text = said.text();
+        let last = format!("line {}", SAID_LINES + 4);
+        assert_eq!(text.lines().count(), SAID_LINES);
+        assert_eq!(text.lines().next(), Some("line 5"));
+        assert_eq!(text.lines().last(), Some(last.as_str()));
+    }
+
+    #[test]
+    fn a_setup_steps_blank_lines_are_not_kept() {
+        let mut said = LastSaid::default();
+        said.push("reason");
+        said.push("   ");
+        assert_eq!(said.text(), "reason");
+    }
+
+    /// A log file at `<temp>/rl-<name>-<pid>.log` with `text` in it.
+    fn log_with(name: &str, text: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("rl-{name}-{}.log", std::process::id()));
+        std::fs::write(&p, text).unwrap();
+        p
+    }
+
+    fn noon_on_the_test_day() -> u64 {
+        released_secs("2026-11-25T12:00:00Z").unwrap() as u64
+    }
+
+    #[test]
+    fn a_log_the_game_adds_to_each_start_is_this_starts_log() {
+        let filler = "[2020-01-01 10:00:05] loading\n".repeat(40);
+        let text = format!("[2020-01-01 10:00:00] first start\n{filler}[2026-11-25 12:00:01] fatal: out of memory\n");
+        let p = log_with("appended", &text);
+        let old = old_inside(&p, noon_on_the_test_day());
+        let _ = std::fs::remove_file(&p);
+        assert!(!old);
+    }
+
+    #[test]
+    fn a_log_that_ends_in_a_long_undated_trace_is_this_starts_log() {
+        let trace = "    at 0x00007ff6a1b2c3d4 in game.exe+0x1234 rax=0000000000000000\n".repeat(200);
+        let text = format!("[2020-01-01 10:00:00] first start\n[2026-11-25 12:00:01] fatal: access violation\n{trace}");
+        assert!(trace.len() > 10 * 1024);
+        let p = log_with("long-trace", &text);
+        let old = old_inside(&p, noon_on_the_test_day());
+        let _ = std::fs::remove_file(&p);
+        assert!(!old);
+    }
+
+    #[test]
+    fn a_log_with_only_old_dates_is_still_old() {
+        let p = log_with("rotated", "[2020-01-01 10:00:00] first start\n[2020-01-01 10:05:00] quit\n");
+        let old = old_inside(&p, noon_on_the_test_day());
+        let _ = std::fs::remove_file(&p);
+        assert!(old);
+    }
+
+    #[test]
+    fn a_setup_steps_colour_codes_are_taken_out() {
+        assert_eq!(plain_line("\u{1b}[1;31merror:\u{1b}[0m vulkan missing"), "error: vulkan missing");
+    }
+
+    #[test]
+    fn a_progress_bar_drawn_over_itself_keeps_only_its_last_drawing() {
+        assert_eq!(plain_line("10%\r50%\rdone"), "done");
     }
 
     #[test]
@@ -11380,11 +13942,15 @@ mod tests {
             &[],
             &|_, _| {},
             &|| {
-                if generated_file.exists() {
+                // Stop once the tool has written its file, not as soon as the file exists: the shell creates
+                // it empty first and writes the text a moment later (the test failed at random on Windows).
+                if std::fs::read_to_string(&generated_file).is_ok_and(|c| c.contains("generated")) {
                     stopped.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 stopped.load(std::sync::atomic::Ordering::Relaxed)
             },
+            &|| {},
+            None,
         );
 
         assert_eq!(res.unwrap_err(), "Stopped.");
@@ -11401,6 +13967,204 @@ mod tests {
 #[cfg(test)]
 mod prepare_env_tests {
     use super::*;
+
+    fn step_named(dir: &Path, name: &str, script: &str) -> profile::Prepare {
+        std::fs::write(dir.join(name), script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        profile::Prepare { program: vec![name.into()], args: vec![], label: "Step".into(), options: vec![], version: String::new(), done: vec![], env: BTreeMap::new(), keeps_copy: false }
+    }
+
+    fn run_step(dir: &Path, pr: &profile::Prepare) -> Result<(), String> {
+        run_prepare(pr, dir, None, &[], &|_, _| {}, &|| false, &|| {}, None)
+    }
+
+    /// What a program the step left running wrote when it looked for its temp folder a second
+    /// after the step ended ("kept" or "gone"), waiting up to ten seconds for it.
+    fn what_the_helper_found(dir: &Path) -> String {
+        let until = Instant::now() + std::time::Duration::from_secs(10);
+        while Instant::now() < until {
+            let said = std::fs::read_to_string(dir.join("helper.txt")).unwrap_or_default();
+            if !said.trim().is_empty() {
+                return said.trim().to_string();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        String::new()
+    }
+
+    #[test]
+    fn a_program_the_step_left_running_keeps_its_temp_folder() {
+        let dir = std::env::temp_dir().join(format!("rl-prep-helper-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(windows)]
+        let pr = step_named(&dir, "handoff.bat", "@echo off\r\nstart \"\" /b cmd /c \"ping -n 2 127.0.0.1 >nul & if exist \"%TEMP%\\\" (echo kept>helper.txt) else (echo gone>helper.txt)\"\r\nexit /b 0\r\n");
+        #[cfg(not(windows))]
+        let pr = step_named(&dir, "handoff.sh", "#!/bin/sh\n( sleep 1; if [ -d \"$TMPDIR\" ]; then echo kept; else echo gone; fi > helper.txt ) &\nexit 0\n");
+        run_step(&dir, &pr).unwrap();
+        let found = what_the_helper_found(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found, "kept");
+    }
+
+    #[test]
+    fn a_step_that_leaves_nothing_running_takes_its_temp_folder_away() {
+        let dir = std::env::temp_dir().join(format!("rl-prep-alone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(windows)]
+        let pr = step_named(&dir, "alone.bat", "@echo off\r\nexit /b 0\r\n");
+        #[cfg(not(windows))]
+        let pr = step_named(&dir, "alone.sh", "#!/bin/sh\nexit 0\n");
+        run_step(&dir, &pr).unwrap();
+        let gone = !dir.join(setup_temp::FOLDER).exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(gone);
+    }
+
+    fn fresh_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rl-handoff-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A step that hands its build to a program it starts without waiting, then ends at once, with
+    /// `built.txt` as its `done` file. `win`: the program and its arguments for `start /b`; `sh`:
+    /// the shell commands run in the background.
+    fn hands_off(dir: &Path, win: &str, sh: &str) -> profile::Prepare {
+        hands_off_saying(dir, "handing off", win, sh)
+    }
+
+    /// The same, with the step printing `line` before it ends.
+    fn hands_off_saying(dir: &Path, line: &str, win: &str, sh: &str) -> profile::Prepare {
+        #[cfg(windows)]
+        let mut pr = step_named(dir, "handoff.bat", &format!("@echo off\r\necho {line}\r\nstart \"\" /b {win}\r\nexit /b 0\r\n"));
+        #[cfg(not(windows))]
+        let mut pr = step_named(dir, "handoff.sh", &format!("#!/bin/sh\necho \"{line}\"\n( {sh} ) &\nexit 0\n"));
+        let _ = (win, sh);
+        pr.done = vec![dir.join("built.txt").to_string_lossy().to_string()];
+        pr
+    }
+
+    /// The step run with a hand-off that may sit idle for `idle` (seconds, not the real minutes).
+    fn run_waiting(dir: &Path, pr: &profile::Prepare, idle: u64, stopped: &dyn Fn() -> bool, report: &dyn Fn(f32, String)) -> Result<(), String> {
+        run_prepare_idle(pr, dir, None, &[], report, stopped, &|| {}, None, std::time::Duration::from_secs(idle))
+    }
+
+    #[test]
+    fn a_build_handed_off_is_waited_for_until_its_done_file_appears() {
+        let dir = fresh_dir("wait");
+        let pr = hands_off(&dir, "cmd /c \"ping -n 3 127.0.0.1 >nul & echo built>built.txt\"", "sleep 2; echo built > built.txt");
+        let shown = std::cell::RefCell::new(Vec::<String>::new());
+        let began = Instant::now();
+        let res = run_waiting(&dir, &pr, 30, &|| false, &|_, t| shown.borrow_mut().push(t));
+        let took = began.elapsed();
+        let built = dir.join("built.txt").is_file();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(res, Ok(()));
+        assert!(built, "returned once the file was there");
+        assert!(took >= std::time::Duration::from_millis(1500), "waited for it: {took:?}");
+        assert!(shown.borrow().iter().any(|t| t.starts_with(STILL_BUILDING)), "showed it was still building: {:?}", shown.borrow());
+    }
+
+    #[test]
+    fn a_hand_off_that_ends_without_its_done_file_is_an_error() {
+        let dir = fresh_dir("unbuilt");
+        let pr = hands_off(&dir, "cmd /c \"ping -n 2 127.0.0.1 >nul & echo almost there\"", "sleep 1; echo almost there");
+        let res = run_waiting(&dir, &pr, 30, &|| false, &|_, _| {});
+        let temp_gone = !dir.join(setup_temp::FOLDER).exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        let e = res.unwrap_err();
+        assert_eq!(e.lines().next(), Some(HANDOFF_UNFINISHED));
+        assert!(e.contains("almost there"), "with what it printed last: {e}");
+        assert!(temp_gone, "nothing left running: its temp folder goes");
+    }
+
+    #[test]
+    fn a_step_that_says_it_is_already_built_returns_at_once_while_its_helper_idles() {
+        let dir = fresh_dir("helper");
+        let pr = hands_off_saying(&dir, "progress 1 Already built", "cmd /c \"ping -n 8 127.0.0.1 >nul\"", "sleep 8");
+        std::fs::write(dir.join("built.txt"), b"built").unwrap();
+        let began = Instant::now();
+        let res = run_waiting(&dir, &pr, 30, &|| false, &|_, _| {});
+        let took = began.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(res, Ok(()));
+        assert!(took < std::time::Duration::from_secs(4), "didn't wait for the helper: {took:?}");
+    }
+
+    #[test]
+    fn the_last_builds_done_file_does_not_count_for_a_hand_off() {
+        let dir = fresh_dir("rebuild");
+        let pr = hands_off(&dir, "cmd /c \"ping -n 3 127.0.0.1 >nul & echo again>built.txt\"", "sleep 2; echo again > built.txt");
+        std::fs::write(dir.join("built.txt"), b"last build").unwrap();
+        let began = Instant::now();
+        let res = run_waiting(&dir, &pr, 30, &|| false, &|_, _| {});
+        let took = began.elapsed();
+        let now = std::fs::read_to_string(dir.join("built.txt")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(res, Ok(()));
+        assert!(took >= std::time::Duration::from_millis(1500), "waited for it to be written again: {took:?}");
+        assert_eq!(now.trim(), "again");
+    }
+
+    #[test]
+    fn cancel_while_waiting_ends_the_build_it_handed_off_to() {
+        let dir = fresh_dir("cancel");
+        let pr = hands_off(&dir, "cmd /c \"ping -n 4 127.0.0.1 >nul & echo alive>alive.txt\"", "sleep 3; echo alive > alive.txt");
+        let began = Instant::now();
+        let res = run_waiting(&dir, &pr, 30, &|| began.elapsed() > std::time::Duration::from_secs(1), &|_, _| {});
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        let alive = dir.join("alive.txt").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(res, Err("Stopped.".to_string()));
+        assert!(!alive, "the helper was ended with it");
+    }
+
+    #[test]
+    fn a_hand_off_idle_past_its_window_is_ended_and_an_error() {
+        let dir = fresh_dir("idle");
+        let pr = hands_off(&dir, "cmd /c \"ping -n 12 127.0.0.1 >nul & echo alive>alive.txt\"", "sleep 10; echo alive > alive.txt");
+        let began = Instant::now();
+        let res = run_waiting(&dir, &pr, 3, &|| false, &|_, _| {});
+        let took = began.elapsed();
+        std::thread::sleep(std::time::Duration::from_secs(9));
+        let alive = dir.join("alive.txt").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(res.unwrap_err().lines().next(), Some(HANDOFF_UNFINISHED));
+        assert!(took < std::time::Duration::from_secs(8), "given up on once idle: {took:?}");
+        assert!(!alive, "the idle helper was ended");
+    }
+
+    #[test]
+    fn a_hand_off_that_only_uses_the_cpu_is_still_working() {
+        let dir = fresh_dir("busy");
+        let win = "powershell -NoProfile -Command \"$e=(Get-Date).AddSeconds(7); while((Get-Date) -lt $e){}; Set-Content built.txt built\"";
+        let sh = "e=$(( $(date +%s) + 7 )); while [ $(date +%s) -lt $e ]; do :; done; echo built > built.txt";
+        let pr = hands_off(&dir, win, sh);
+        let res = run_waiting(&dir, &pr, 4, &|| false, &|_, _| {});
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(res, Ok(()));
+    }
+
+    #[test]
+    fn a_proc_stat_line_gives_its_cpu_time_when_in_the_group() {
+        let stat = "4242 (my (odd) prog) S 1 4200 4200 0 -1 4194304 100 0 0 0 30 12 0 0 20 0 1 0 100 0 0";
+        assert_eq!(stat_cpu_in_group(stat, 4200), Some(42));
+        assert_eq!(stat_cpu_in_group(stat, 4201), None);
+    }
+
+    #[test]
+    fn a_ps_time_is_read_as_hundredths() {
+        assert_eq!(ps_hundredths("0:00.03"), 3);
+        assert_eq!(ps_hundredths("2:03.45"), 12345);
+        assert_eq!(ps_hundredths("1-00:00:01"), 8640100);
+    }
 
     /// A setup step that writes down what it was given: its temp folder (and whether it was
     /// there), the launcher's names and one of its own from prepare.env.
@@ -11427,13 +14191,100 @@ mod prepare_env_tests {
         PathBuf::from(std::fs::read_to_string(dir.join(file)).unwrap().trim())
     }
 
+    /// A step that prints a progress line and 15 numbered lines, then fails with code 1.
+    #[cfg(unix)]
+    fn talker(dir: &Path) -> profile::Prepare {
+        use std::os::unix::fs::PermissionsExt;
+        let script = "#!/bin/sh\necho 'progress 0.5 Checking'\nfor i in $(seq 1 15); do echo \"line $i\"; done\nexit 1\n";
+        std::fs::write(dir.join("talk.sh"), script).unwrap();
+        std::fs::set_permissions(dir.join("talk.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        profile::Prepare { program: vec!["talk.sh".into()], ..Default::default() }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_step_shows_its_last_lines_and_its_full_log_keeps_every_line() {
+        let dir = std::env::temp_dir().join(format!("rl-prep-talk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pr = talker(&dir);
+        let log = setup_output_file(&dir, "talker").unwrap();
+        let e = run_prepare(&pr, &dir, Some(&dir), &[], &|_, _| {}, &|| false, &|| {}, Some(&log)).unwrap_err();
+        let full = std::fs::read_to_string(setup_output_path(&dir, "talker")).unwrap();
+        assert_eq!(e.lines().next(), Some("Its setup step stopped with code 1."));
+        assert_eq!(e.lines().nth(1), Some("line 6"));
+        assert_eq!(e.lines().last(), Some("line 15"));
+        assert_eq!(full.lines().count(), 16, "the progress line and all 15 lines");
+        assert_eq!(full.lines().next(), Some("progress 0.5 Checking"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every line the reader gets from what a step printed, as it would come out of its pipe.
+    fn lines_read(printed: &[u8]) -> Vec<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        send_lines(printed, tx);
+        rx.try_iter().collect()
+    }
+
+    #[test]
+    fn a_line_that_isnt_utf8_doesnt_stop_the_reading() {
+        // "Готово" in Windows-1251, as a step on a Russian Windows prints it.
+        let printed = b"progress 0.5 \xc3\xee\xf2\xee\xe2\xee\r\nprogress 0.9 Next\nlast";
+        let lines = lines_read(printed);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[1..], ["progress 0.9 Next", "last"]);
+    }
+
+    /// A step that prints a line in Latin-1, then more than a pipe holds, then fails with its own
+    /// code 1: the failure is what shows its last lines, and its code is its own, not a broken pipe's.
+    #[cfg(unix)]
+    #[test]
+    fn a_step_that_prints_a_line_that_isnt_utf8_runs_to_its_own_end() {
+        let dir = std::env::temp_dir().join(format!("rl-prep-latin1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pr = step_named(&dir, "latin1.sh", "#!/bin/sh\nprintf 'Caf\\351 ready\\n'\nseq 1 20000\necho 'the end'\nexit 1\n");
+        let e = run_prepare(&pr, &dir, Some(&dir), &[], &|_, _| {}, &|| false, &|| {}, None).unwrap_err();
+        assert_eq!(e.lines().next(), Some("Its setup step stopped with code 1."));
+        assert_eq!(e.lines().last(), Some("the end"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Set Up Again whose step can't start (its program missing): the last build isn't marked
+    /// as cut short, so the game still plays.
+    #[test]
+    fn a_step_that_cant_start_leaves_the_build_unmarked() {
+        let dir = std::env::temp_dir().join(format!("rl-prep-nostart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pr = profile::Prepare { program: vec!["missing-builder".into()], ..Default::default() };
+        let marked = std::cell::Cell::new(0);
+        let res = run_prepare(&pr, &dir, Some(&dir), &[], &|_, _| {}, &|| false, &|| marked.set(marked.get() + 1), None);
+        assert!(res.is_err());
+        assert_eq!(marked.get(), 0, "nothing was written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A step that starts is marked once, as it starts.
+    #[test]
+    fn a_step_that_starts_marks_the_build() {
+        let dir = std::env::temp_dir().join(format!("rl-prep-marks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pr = tattler(&dir);
+        let marked = std::cell::Cell::new(0);
+        run_prepare(&pr, &dir, Some(&dir), &[], &|_, _| {}, &|| false, &|| marked.set(marked.get() + 1), None).unwrap();
+        assert_eq!(marked.get(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_setup_step_gets_its_own_temp_folder_and_the_data_folder() {
         let dir = std::env::temp_dir().join(format!("rl-prep-env-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let pr = tattler(&dir);
-        run_prepare(&pr, &dir, Some(&dir), &[], &|_, _| {}, &|| false).unwrap();
+        run_prepare(&pr, &dir, Some(&dir), &[], &|_, _| {}, &|| false, &|| {}, None).unwrap();
         let temp = dir.join(setup_temp::FOLDER);
         assert_eq!(said(&dir, "temp.txt"), temp);
         assert_eq!(said(&dir, "tmp.txt"), temp);
@@ -11453,11 +14304,69 @@ mod prepare_env_tests {
         std::fs::create_dir_all(dir.join(setup_temp::FOLDER)).unwrap();
         std::fs::write(dir.join(setup_temp::FOLDER).join("release.txt"), b"theirs").unwrap();
         let pr = tattler(&dir);
-        let e = run_prepare(&pr, &dir, Some(&dir), &[], &|_, _| {}, &|| false).unwrap_err();
+        let e = run_prepare(&pr, &dir, Some(&dir), &[], &|_, _| {}, &|| false, &|| {}, None).unwrap_err();
         assert_eq!(e, setup_temp::NOT_OURS);
         assert!(!dir.join("temp.txt").exists(), "the step didn't run");
         assert!(dir.join(setup_temp::FOLDER).join("release.txt").is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A step that prints `lines` and exits with `code`.
+    fn sayer(dir: &Path, lines: &[&str], code: i32) -> profile::Prepare {
+        #[cfg(windows)]
+        let (name, script) = ("say.bat", format!("@echo off\r\n{}exit /b {code}\r\n", lines.iter().map(|l| format!("echo {l}\r\n")).collect::<String>()));
+        #[cfg(not(windows))]
+        let (name, script) = ("say.sh", format!("#!/bin/sh\n{}exit {code}\n", lines.iter().map(|l| format!("echo '{l}'\n")).collect::<String>()));
+        std::fs::write(dir.join(name), script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        profile::Prepare { program: vec![name.into()], ..Default::default() }
+    }
+
+    #[test]
+    fn a_step_that_says_an_input_is_wrong_and_fails_names_it() {
+        let dir = std::env::temp_dir().join(format!("rl-prep-wrong-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pr = sayer(&dir, &["Reading the firmware", "wrong-input firmware No .nca files in that folder."], 2);
+        let e = run_prepare(&pr, &dir, None, &[], &|_, _| {}, &|| false, &|| {}, None).unwrap_err();
+        let (first, failed) = e.split_once('\n').unwrap();
+        assert_eq!(first, "WRONG_INPUT|firmware|No .nca files in that folder.");
+        assert_eq!(failed, "Its setup step stopped with code 2.\nReading the firmware", "the line itself isn't one of the last lines shown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_step_that_says_an_input_is_wrong_but_works_is_fine() {
+        let dir = std::env::temp_dir().join(format!("rl-prep-wrong-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pr = sayer(&dir, &["wrong-input firmware Not that one."], 0);
+        assert!(run_prepare(&pr, &dir, None, &[], &|_, _| {}, &|| false, &|| {}, None).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_wrong_input_counts_only_for_a_file_the_player_picks() {
+        let p: profile::Profile = serde_json::from_value(serde_json::json!({ "inputs": [
+            { "id": "base", "label": "Your game", "formats": [{ "type": "file" }] },
+            { "id": "firmware", "label": "Firmware folder", "role": "other", "formats": [{ "type": "folder" }] },
+            { "id": "keys", "label": "prod.keys", "role": "key", "formats": [{ "type": "file", "extensions": ["keys"] }] },
+            { "id": "common", "label": "Wii U common key", "role": "key", "shared": "wiiu.common-key" }
+        ]})).unwrap();
+        let failed = "Its setup step stopped with code 1.\nNope";
+        assert_eq!(super::named_wrong(super::wrong_input("firmware", "Empty.", failed), &p), format!("WRONG_INPUT|firmware|Empty.\n{failed}"));
+        // Switch keys are a file picked for this game too.
+        assert_eq!(super::named_wrong(super::wrong_input("keys", "Not prod.keys.", failed), &p), format!("WRONG_INPUT|keys|Not prod.keys.\n{failed}"));
+        // The copy is the box on the setup screen.
+        assert_eq!(super::named_wrong(super::wrong_input("base", "Not an NSP.", failed), &p), format!("WRONG_INPUT|game|Not an NSP.\n{failed}"));
+        // Unknown ids, and a shared key (not this game's own file), read as any failure.
+        assert_eq!(super::named_wrong(super::wrong_input("typo", "x", failed), &p), failed);
+        assert_eq!(super::named_wrong(super::wrong_input("common", "x", failed), &p), failed);
+        assert_eq!(super::named_wrong(failed.to_string(), &p), failed);
     }
 }
 
@@ -11483,7 +14392,7 @@ mod set_up_marks_tests {
 
     fn status(p: &profile::Profile, g: &Installed, sub: &str, dir: &Path) -> setup_state::Status {
         let rows = inputs::rows(p, g, dir).unwrap();
-        setup_state::of(&setup_state::Facts { profile: p, game: g, rows: &rows, set_up: mark_of(g, Some(sub)), own_program: false, skipped: false })
+        setup_state::of(&setup_state::Facts { profile: p, game: g, rows: &rows, set_up: mark_of(g, Some(sub)), cut: cut_of(g, Some(sub)), own_program: false, skipped: false })
     }
 
     #[test]
@@ -11518,6 +14427,29 @@ mod set_up_marks_tests {
         own.games.entry("ga".into()).or_default().set_up = "v0".into();
         assert_eq!(mark_of(&own, Some("ga")), "v0");
         assert_eq!(mark_of(&own, None), "v1");
+    }
+
+    /// The whole recomp's build was cut short, then game A was built on its own and that worked:
+    /// A plays, and B (no build of its own) still builds again.
+    #[test]
+    fn a_game_of_several_built_after_the_recomps_cut_build_plays() {
+        let mut g = Installed { set_up: "v1".into(), build_cut: true, ..Default::default() };
+        let a = g.games.entry("ga".into()).or_default();
+        a.set_up = "v1".into();
+        a.build_cut = false;
+        assert!(!cut_of(&g, Some("ga")));
+        assert!(cut_of(&g, Some("gb")));
+        assert!(cut_of(&g, None));
+    }
+
+    /// Game A's own build cut short before it had one that worked: A builds again, the recomp's
+    /// other games don't.
+    #[test]
+    fn a_game_of_several_cut_short_on_its_first_own_build_builds_again() {
+        let mut g = Installed { set_up: "v1".into(), ..Default::default() };
+        g.games.entry("ga".into()).or_default().build_cut = true;
+        assert!(cut_of(&g, Some("ga")));
+        assert!(!cut_of(&g, Some("gb")));
     }
 
     #[test]
@@ -11576,6 +14508,25 @@ mod easy_skip_tests {
         let mut ui = json!({ "easy_skip": ["hopper"] });
         rename_id(&mut ui, "hopper", "hopper-2");
         assert!(easy_skipped(&ui, "hopper-2"));
+    }
+
+    #[test]
+    fn a_game_installed_under_the_settings_switch_keeps_skipping() {
+        let mut ui = json!({ "easy_skip_all": true });
+        assert!(fresh_install_skips(&mut ui, "hopper"));
+    }
+
+    #[test]
+    fn a_game_installed_without_a_skip_gets_easy_setup() {
+        let mut ui = json!({ "easy_skip_all": false, "easy_skip": ["skyracer"] });
+        assert!(!fresh_install_skips(&mut ui, "hopper"));
+    }
+
+    #[test]
+    fn a_ticked_game_skips_and_leaves_the_list() {
+        let mut ui = json!({ "easy_skip": ["hopper"] });
+        assert!(fresh_install_skips(&mut ui, "hopper"));
+        assert!(!easy_skipped(&ui, "hopper"));
     }
 }
 
@@ -11642,5 +14593,130 @@ mod beta54_tests {
         std::fs::create_dir_all(from.join(swap::FOLDER).join("old")).unwrap();
         assert!(holds_same_game(&g, &to), "old files an update set aside aren't the game's");
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod saved_soon_tests {
+    use super::*;
+
+    fn cat(apps: Value) -> Value {
+        json!({ "apps": apps })
+    }
+
+    #[test]
+    fn coming_soon_ids_leave_out_the_players_own() {
+        let c = cat(json!([{ "id": "a", "soon": true }, { "id": "b" }, { "id": "c", "soon": true, "custom": true }]));
+        assert_eq!(soon_ids(&c), vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn a_saved_game_that_came_out_is_told_about() {
+        let c = cat(json!([{ "id": "a" }, { "id": "b", "soon": true }]));
+        let saved = vec!["a".to_string(), "b".to_string()];
+        let was = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(saved_out_now(&c, &saved, &was), vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn only_saved_games_that_were_coming_soon_are_told_about() {
+        let c = cat(json!([{ "id": "a" }, { "id": "b" }]));
+        // b was never Coming Soon, and c wasn't saved.
+        assert!(saved_out_now(&c, &["b".to_string()], &["a".to_string()]).is_empty());
+        assert!(saved_out_now(&c, &[], &["a".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn a_saved_game_that_left_the_catalog_is_not_out() {
+        let c = cat(json!([{ "id": "b", "soon": true }]));
+        assert!(saved_out_now(&c, &["a".to_string()], &["a".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn nothing_is_told_before_a_catalog_was_seen() {
+        let c = cat(json!([{ "id": "a" }]));
+        assert!(saved_out_now(&c, &["a".to_string()], &[]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod one_road_move_tests {
+    use super::*;
+
+    // Off Windows a .exe program goes through Proton, which the move leaves alone.
+    const PROG: &str = if cfg!(windows) { "game.exe" } else { "game" };
+
+    fn folder(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rl-oneroad-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+    fn with_program(d: &Path) {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join(PROG), b"MZ").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(d.join(PROG), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_game_whose_drive_is_out_is_tried_again_once_it_is_back() {
+        let d = folder("drive");
+        let entry = json!({ "id": "x", "launcher_from": "store", "launcher": { "format": 1, "start": { "program": [PROG], "args": ["--fast"] } } });
+        let g = Installed { id: "x".into(), path: d.clone(), tag: "v1".into(), ..Default::default() };
+        // First load: the drive is out, so nothing is decided and nothing is kept.
+        assert!(one_road_outcome(&g, &entry).is_none());
+        // Next load: it's back, and it moves.
+        with_program(&d);
+        let m = one_road_outcome(&g, &entry).unwrap().unwrap();
+        assert_eq!((m.exe, m.args.as_str()), (Some(PathBuf::from(PROG)), "--fast"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_picked_copy_on_a_drive_thats_out_is_tried_again_later() {
+        let d = folder("copy");
+        with_program(&d);
+        let entry = json!({ "id": "x", "launcher_from": "store", "launcher": { "format": 1, "start": { "program": [PROG], "args": ["--iso", "{game}"] }, "game": { "kind": "iso" } } });
+        let disc = d.join("out").join("disc.iso");
+        let mut g = Installed { id: "x".into(), path: d.clone(), tag: "v1".into(), ..Default::default() };
+        g.setup_inputs.insert("game".into(), disc.clone());
+        assert!(one_road_outcome(&g, &entry).is_none(), "not taken for a game the player hasn't set up");
+        std::fs::create_dir_all(disc.parent().unwrap()).unwrap();
+        std::fs::write(&disc, b"x").unwrap();
+        let m = one_road_outcome(&g, &entry).unwrap().unwrap();
+        assert_eq!(launch_options::parse(&m.args).unwrap().args, vec!["--iso".to_string(), disc.to_string_lossy().into_owned()]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_moved_games_launch_options_and_saves_go_with_it() {
+        let d = folder("move");
+        with_program(&d);
+        let disc = d.join("disc.iso");
+        std::fs::write(&disc, b"x").unwrap();
+        let entry = json!({ "id": "x", "launcher_from": "store", "launcher": { "format": 1, "start": { "program": [PROG], "args": ["--iso", "{game}"] }, "game": { "kind": "iso" }, "saves": ["{install}/saves"] } });
+        let mut g = Installed { id: "x".into(), path: d.clone(), tag: "v1".into(), ..Default::default() };
+        g.setup_inputs.insert("game".into(), disc.clone());
+        let m = one_road_outcome(&g, &entry).unwrap().unwrap();
+        g.args = m.args;
+        g.save_place = m.save_place;
+        // What move_game does with the record once the folder is copied to another drive.
+        let to = std::env::temp_dir().join(format!("rl-oneroad-moved to-{}", std::process::id()));
+        let moved = Installed { path: to.clone(), args: launch_options::rebase(&g.args, &g.path, &to), ..g.clone() };
+        assert_eq!(launch_options::parse(&moved.args).unwrap().args, vec!["--iso".to_string(), to.join("disc.iso").to_string_lossy().into_owned()]);
+        assert_eq!(saves::resolve_for(moved.save_place.as_deref().unwrap(), &moved), to.join("saves"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_move_planned_before_an_update_landed_waits_for_next_time() {
+        let planned = Installed { id: "x".into(), path: PathBuf::from("/g/x"), tag: "v1".into(), args: "--a".into(), ..Default::default() };
+        assert!(same_install(&planned.clone(), &planned));
+        for now in [Installed { tag: "v2".into(), ..planned.clone() }, Installed { path: PathBuf::from("/h/x"), ..planned.clone() }, Installed { args: "--b".into(), ..planned.clone() }, Installed { exe: Some(PathBuf::from("new.exe")), ..planned.clone() }] {
+            assert!(!same_install(&now, &planned));
+        }
     }
 }

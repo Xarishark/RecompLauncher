@@ -40,9 +40,16 @@ function childArt(c, a, g, k) {
   c[pk] = g[pk] || (g[k] ? '' : a[pk] || '');
 }
 
+// A game's pictures in the catalog: its own, and its project's (set on the website).
+const GAME_ART = ['cover', 'hero', 'logo', 'icon', 'project_cover', 'project_hero', 'project_logo', 'project_icon'];
 // One game as an app the pages and tiles can show: the recomp's details, the game's name and art
 // (falling back to the recomp's). Not part of the version groups; Discover lists it through withGames.
 function childApp(a, g) {
+  // The catalog's art for the game wins over the core's list: that list is read once, as the
+  // window opens or the Library changes, so art added to the website since (a series' covers)
+  // would otherwise wait for a restart, and every game showed the recomp's cover until then.
+  const mine = (Array.isArray(a.games) ? a.games : []).find((x) => x && x.id === g.id);
+  if (mine && mine !== g) g = Object.assign({}, g, Object.fromEntries(GAME_ART.filter((k) => mine[k]).map((k) => [k, mine[k]])));
   const c = Object.assign({}, a, {
     id: a.id + GAME_SEP + g.id, name: g.name, game: g.name, parent: a.id, parentName: a.name, sub: g.id,
     menuPick: !(Array.isArray(g.args) && g.args.length),
@@ -212,9 +219,10 @@ function playtimeRows(a, total) {
 
 // What the core is asked with a game's id. Most things are the recomp's (its install, updates,
 // folder, settings): those get the recomp's id. Playing it, its setup, shortcuts and achievements
-// go by the game's own id, and so do its saves when it keeps its own.
-const GAME_CMDS = new Set(['play', 'game_info', 'game_setup', 'setup_inputs_run', 'desktop_shortcut', 'add_to_steam', 'ach_game', 'ach_set_disc', 'ach_set_folder']);
-const SAVE_CMDS = new Set(['saves_check', 'saves_pick', 'saves_info', 'saves_status', 'saves_peek', 'saves_upload_now', 'saves_backup', 'saves_restore', 'saves_cloud_delete', 'saves_open', 'saves_open_backups']);
+// go by the game's own id, and so do its saves when it keeps its own. A setup run is kept under the
+// id it started with, so stopping it has to send that same id.
+const GAME_CMDS = new Set(['play', 'game_info', 'game_setup', 'setup_copy', 'setup_inputs_run', 'setup_cancel', 'desktop_shortcut', 'add_to_steam', 'ach_game', 'ach_set_disc', 'ach_set_folder']);
+const SAVE_CMDS = new Set(['saves_check', 'saves_pick', 'saves_play_without_cloud', 'saves_info', 'saves_status', 'saves_peek', 'saves_upload_now', 'saves_backup', 'saves_restore', 'saves_cloud_delete', 'saves_open', 'saves_open_backups']);
 function gameArgs(cmd, args) {
   if (!args || typeof args.id !== 'string') return args;
   const s = subOf(args.id);

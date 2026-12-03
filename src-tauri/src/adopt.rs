@@ -229,7 +229,7 @@ fn loose_images(home: &Path, data_home: &Path, skip: &[PathBuf]) -> Vec<PathBuf>
 #[cfg(any(target_os = "linux", test))]
 fn image_repo(image: &Path) -> String {
     let bytes = crate::appimage::manifest(image).unwrap_or_default();
-    let profile: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let profile = crate::profile::parse_json_bytes(&bytes).unwrap_or(Value::Null);
     profile.get("repo").and_then(Value::as_str).unwrap_or("").to_string()
 }
 
@@ -328,7 +328,7 @@ pub fn library_roots() -> Vec<PathBuf> {
 /// its settings is lost and the games in it look missing).
 fn lib_json(file: &Path) -> Option<Value> {
     let b = std::fs::read(file).ok()?;
-    serde_json::from_slice(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&b)).ok()
+    crate::profile::parse_json_bytes(&b)
 }
 
 pub fn is_library(dir: &Path) -> bool {
@@ -606,7 +606,7 @@ pub async fn migrate_pick(st: State<'_, App>, path: String) -> Res<Vec<Found>> {
 fn read_repo(dir: &Path) -> String {
     crate::profile::release_profile(dir).map(|p| p.profile.repo)
         .or_else(|| std::fs::read(dir.join("recomplauncher.json")).ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|b| crate::profile::parse_json_bytes(&b))
             .and_then(|v| v.get("repo").and_then(Value::as_str).map(String::from)))
         .unwrap_or_default()
 }
@@ -621,13 +621,6 @@ pub async fn adopt_pick(st: State<'_, App>, path: String) -> Res<Vec<Found>> {
     let p = PathBuf::from(&path);
     let os = crate::assets::os_now();
     let mut out = vec![];
-    // Games in the Library waiting for the program their own installer built (it put the game in a
-    // folder the launcher didn't know): found in the folder picked, they're connected to it.
-    let look = if p.is_dir() { p.clone() } else { p.parent().map(Path::to_path_buf).unwrap_or_default() };
-    for (id, folder, exe) in crate::own_setup::attach_built(&st, &look) {
-        let name = st.lib.lock().unwrap().installed.get(&id).map(|g| g.name.clone()).unwrap_or_default();
-        out.push(Found { id, name, path: folder, exe: exe.file_name().map(PathBuf::from), tag: String::new(), from: "linked".into(), have: true, ..Default::default() });
-    }
     let other = if is_library(&p) { Some(p.clone()) } else { p.parent().filter(|d| is_library(d)).map(Path::to_path_buf) };
     if let Some(root) = other {
         out.extend(from_library(&cat, &root, os).into_iter().filter(|f| !f.missing));
@@ -688,10 +681,7 @@ pub async fn adopt_pick(st: State<'_, App>, path: String) -> Res<Vec<Found>> {
         return Err(Error::Msg("That isn't there.".into()));
     }
     let have: Vec<Installed> = st.lib.lock().unwrap().installed.values().cloned().collect();
-    let linked: Vec<PathBuf> = out.iter().filter(|f| f.from == "linked").map(|f| f.path.clone()).collect();
     mark(&mut out, &have);
-    // Connected just now: shown as in the Library, once.
-    out.retain(|f| f.from == "linked" || !linked.contains(&f.path));
     Ok(out)
 }
 
@@ -718,7 +708,7 @@ pub fn check_folder(dir: &Path, entry: &Value, names: &[String], os: &str) -> (P
         if !theirs.is_empty() && !repo.is_empty() && name_of(&theirs) != name_of(repo) {
             continue;
         }
-        if let Some(start) = crate::profile::find(root, repo, entry).and_then(|p| p.start) {
+        if let Some(start) = crate::profile::find(root, "", entry).and_then(|p| p.start) {
             // On a Mac the program can be an app (start.program names "Game.app").
             let present = |p: &String| root.join(p).is_file() || is_app(&root.join(p));
             if let Some(prog) = start.program.iter().map(|p| p.trim_start_matches("{install}/").to_string()).find(present) {
@@ -822,7 +812,7 @@ pub async fn adopt_add(st: State<'_, App>, items: Vec<Adopt>) -> Res<Vec<Install
                 id: it.id.clone(),
                 name: s("name"),
                 repo: s("repo"),
-                tag: it.tag.trim().to_string(),
+                tag: adopted_tag(&st.dir, &s("repo"), it.tag.trim()),
                 version: s("version"),
                 path: it.path.clone(),
                 exe,
@@ -864,6 +854,14 @@ pub async fn adopt_add(st: State<'_, App>, items: Vec<Adopt>) -> Res<Vec<Install
         }
     }
     Ok(added)
+}
+
+/// The tag a game from another launcher is saved with: as its release spells it (v1.0.0 for 1.0.0)
+/// when its releases are on disk already. Otherwise as it came, and the update check fixes it the
+/// first time it reads them.
+fn adopted_tag(dir: &Path, repo: &str, tag: &str) -> String {
+    let rels: Vec<crate::Release> = catalog::releases_on_disk(dir, repo).and_then(|f| serde_json::from_value(f.data).ok()).unwrap_or_default();
+    crate::exact_tag(&rels, tag).unwrap_or_else(|| tag.to_string())
 }
 
 /// The games just added that are AppImages, unpacked (see plain::bring_in). One that doesn't
@@ -926,8 +924,6 @@ pub(crate) fn move_listing_in(st: &App, cat: &Value, from: &str, to: &str) -> Re
         next.size = k.size;
         next.verified = k.verified;
         next.files = k.files.clone();
-        next.setup = k.setup.clone();
-        next.setup_done = k.setup_done;
         next.cloud = k.cloud;
     }
     {
@@ -961,8 +957,6 @@ fn associated_game(g: &Installed, id: &str, entry: Option<&Value>) -> Installed 
     // These describe files supplied by the previous project's release. Treat the files as
     // the player's own until an explicit installation supplies a new manifest.
     next.files.clear();
-    next.setup = None;
-    next.setup_done = false;
     next.setup_checked = true;
     // Remote saves belong to the old project. Keep local backups, and ask before using the
     // new project's cloud saves instead of silently uploading to a different namespace.
@@ -998,7 +992,7 @@ pub(crate) fn change_project(st: &App, old: &str, project: &str, cat: &Value) ->
         return Err(Error::Msg("That project is already in your Library. Its installation won't be replaced.".into()));
     }
     if [old, new.as_str()].iter().any(|id| st.running.lock().unwrap().contains_key(*id)
-        || st.jobs.lock().unwrap().contains_key(*id) || st.moving.lock().unwrap().contains(*id)
+        || st.jobs.lock().unwrap().contains_key(*id) || crate::files_busy(&st, id).is_some()
         || crate::STARTING.lock().unwrap().iter().any(|starting| starting == *id)
         || crate::setup_busy(id) || crate::mods_busy(id)) {
         return Err(Error::Msg("Stop the game and wait for its downloads, setup and file operations before changing its project.".into()));
@@ -1009,8 +1003,11 @@ pub(crate) fn change_project(st: &App, old: &str, project: &str, cat: &Value) ->
     let next = associated_game(&g, &new, entry);
     // Library ids also key this PC's save notes and looks. Rename them before committing the
     // library; reject collisions, and roll back if moving data or saving the library fails.
-    // The save copies move after (see below).
-    let copies = (crate::saves::dir_of(&st.dir, old, &g), crate::saves::dir_of(&st.dir, &new, &next));
+    // The save copies and the backups kept by id (a game outside the libraries) move after (see below).
+    let copies = [
+        (crate::saves::dir_of(&st.dir, old, &g), crate::saves::dir_of(&st.dir, &new, &next)),
+        (crate::backups_dir(&st.dir, &g), crate::backups_dir(&st.dir, &next)),
+    ];
     let mut dirs = vec![
         (st.dir.join("saves").join(old), st.dir.join("saves").join(&new)),
         (st.dir.join("looks").join(old), st.dir.join("looks").join(&new)),
@@ -1050,10 +1047,9 @@ pub(crate) fn change_project(st: &App, old: &str, project: &str, cat: &Value) ->
     // checked before its original goes, and they join any copies already there; ones that can't
     // move stay where they were, where nothing is lost.
     drop(l);
-    if copies.0 != copies.1 {
-        if let Err(err) = crate::saves::move_copies(std::slice::from_ref(&copies)) {
-            crate::trail::note(format!("{new}: its save copies stayed in {} ({err})", copies.0.display()));
-        }
+    let pairs: Vec<(PathBuf, PathBuf)> = copies.into_iter().filter(|(from, to)| from != to).collect();
+    if let Err(err) = crate::saves::move_copies(&pairs) {
+        crate::trail::note(format!("{new}: its save copies and backups stayed where they were ({err})"));
     }
     Ok(next)
 }

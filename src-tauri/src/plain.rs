@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 /// What to tell the player when a library folder's drive can't hold a Linux game.
 pub const BAD_DRIVE: &str = "Your library folder is on a drive Linux games can't play from: it's formatted for Windows (exFAT, NTFS or FAT), or set up so programs can't run from it. Games there lose their run permission and their links. Pick a library folder on a Linux drive, like your home folder, in Settings → Games and folders.";
 
-/// Kinds of drive that can't keep a program's run permission or a link (fuseblk is how NTFS-3G
-/// and exFAT-FUSE show up).
+/// Kinds of drive that often can't keep a program's run permission or a link, so they're tried
+/// before a game goes there (fuseblk is how NTFS-3G and exFAT-FUSE show up).
 const WINDOWS_DRIVES: [&str; 7] = ["exfat", "vfat", "msdos", "fat", "ntfs", "ntfs3", "fuseblk"];
 
 /// Why the drive `dir` is on can't hold a Linux game, for the trail; None when it can, or when it
@@ -23,10 +23,41 @@ pub fn drive_problem(dir: &Path) -> Option<String> {
     let info = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
     let at = nearest_existing(dir)?;
     let (kind, noexec) = mount_of(&info, &at)?;
-    if WINDOWS_DRIVES.contains(&kind.as_str()) {
-        return Some(format!("it's on a {kind} drive"));
+    if noexec {
+        return Some("its drive is mounted noexec".to_string());
     }
-    noexec.then(|| "its drive is mounted noexec".to_string())
+    if !WINDOWS_DRIVES.contains(&kind.as_str()) {
+        return None;
+    }
+    // A Windows-formatted drive mounted to keep permissions (ntfs3, or NTFS-3G with
+    // `permissions`) plays Linux games fine, so the drive is tried rather than judged by its kind.
+    if keeps_programs(&at) {
+        return None;
+    }
+    Some(format!("it's on a {kind} drive that can't keep a run permission or a link"))
+}
+
+/// Whether a program made in `dir` keeps its run permission and a link to it can be made there:
+/// tried with two throwaway files, removed after. Each try has names of its own, so two installs
+/// or updates checking one library at once don't remove each other's files.
+fn keeps_programs(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TRIES: AtomicU64 = AtomicU64::new(0);
+    let name = format!(".recomplauncher-drive-test-{}-{}", std::process::id(), TRIES.fetch_add(1, Ordering::Relaxed));
+    let file = dir.join(&name);
+    let link = dir.join(format!("{name}-link"));
+    let tried = || -> std::io::Result<bool> {
+        std::fs::write(&file, b"#!/bin/sh\n")?;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))?;
+        let runs = std::fs::metadata(&file)?.permissions().mode() & 0o100 != 0;
+        std::os::unix::fs::symlink(&name, &link)?;
+        Ok(runs && std::fs::read_link(&link)? == Path::new(&name))
+    };
+    let kept = tried().unwrap_or(false);
+    let _ = std::fs::remove_file(&link);
+    let _ = std::fs::remove_file(&file);
+    kept
 }
 
 /// Err with `BAD_DRIVE` when a game can't play from `dir`'s drive.
@@ -116,7 +147,7 @@ pub fn image_of(g: &Installed) -> Option<PathBuf> {
 }
 
 fn is_image(p: &Path) -> bool {
-    p.extension().is_some_and(|x| x.eq_ignore_ascii_case("appimage")) && p.is_file()
+    p.is_file() && crate::appimage::is_real_appimage(p)
 }
 
 /// A game's name from its AppImage's file name, for one that doesn't say its own: the words before
@@ -182,10 +213,6 @@ pub fn bring_in(st: &App, id: &str, image: &Path) -> Result<Brought, Error> {
     }
     let target = if in_place { g.path.clone() } else { new_folder(&default_lib, &next) };
     next.path = target.clone();
-    // A setup that was the AppImage is nothing to run anymore.
-    if next.setup.as_deref().is_some_and(|s| g.path.join(s) == image) {
-        next.setup = None;
-    }
     if in_place {
         put_in_place(st, &g, next, image, &staged, &staging)?;
     } else {
@@ -307,6 +334,43 @@ mod tests {
     }
 
     #[test]
+    fn a_drive_that_keeps_programs_and_links_passes_and_is_left_clean() {
+        let d = std::env::temp_dir().join(format!("rl-plain-drive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(keeps_programs(&d));
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn two_checks_at_once_in_one_folder_both_pass_and_leave_it_clean() {
+        let d = std::env::temp_dir().join(format!("rl-plain-drive-twice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for _ in 0..50 {
+            let start = std::sync::Barrier::new(2);
+            let check = || {
+                start.wait();
+                keeps_programs(&d)
+            };
+            let (a, b) = std::thread::scope(|s| {
+                let a = s.spawn(check);
+                let b = s.spawn(check);
+                (a.join().unwrap(), b.join().unwrap())
+            });
+            assert!(a && b);
+            assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_folder_that_cant_be_written_doesnt_pass() {
+        assert!(!keeps_programs(Path::new("/nonexistent-rl-drive-test")));
+    }
+
+    #[test]
     fn a_folder_named_like_another_mount_isnt_on_it() {
         // /mnt/stuffing isn't inside /mnt/stuff.
         assert_eq!(mount_of(INFO, Path::new("/mnt/stuffing")), Some(("btrfs".into(), false)));
@@ -386,6 +450,89 @@ mod tests {
         assert!(!image.exists());
         assert_eq!(std::fs::read(d.join("lib/game/settings.ini")).unwrap(), b"player's");
         assert!(!d.join("lib/game").join(swap::FOLDER).exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    const STAND_IN: &[u8] = b"#!/bin/sh\nexec \"$(dirname \"$0\")/AppRun\" \"$@\"\n";
+
+    #[test]
+    fn a_script_named_like_an_appimage_isnt_the_games_image() {
+        let (d, _) = place("stand-in-image");
+        let game = d.join("lib/game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("AppRun"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(game.join("OldName.AppImage"), STAND_IN).unwrap();
+        assert!(!is_image(&game.join("OldName.AppImage")));
+        let mut g = Installed { path: game.clone(), exe: None, ..Default::default() };
+        assert_eq!(image_of(&g), None);
+        g.exe = Some("OldName.AppImage".into());
+        assert_eq!(image_of(&g), None);
+        // A real one beside it is still the game's image.
+        put_image(&game.join("Game.AppImage"));
+        assert!(is_image(&game.join("Game.AppImage")));
+        g.exe = None;
+        assert_eq!(image_of(&g), Some(game.join("Game.AppImage")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn play_with_no_program_leaves_a_script_named_like_an_appimage_alone() {
+        let (d, mut lib) = place("stand-in-play");
+        let game = d.join("lib/game");
+        std::fs::create_dir_all(game.join("usr/bin")).unwrap();
+        std::fs::write(game.join("AppRun"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(game.join("OldName.AppImage"), STAND_IN).unwrap();
+        let files = vec![PathBuf::from("AppRun"), PathBuf::from("OldName.AppImage")];
+        let g = Installed { id: "game".into(), name: "Game".into(), path: game.clone(), exe: None, files: files.clone(), sha256: "abc".into(), ..Default::default() };
+        lib.installed.insert(g.id.clone(), g);
+        let st = crate::tests::app_in(&d, lib);
+
+        let got = crate::in_plain_folder(&st, "game").unwrap();
+
+        assert_eq!(got.path, game);
+        assert_eq!(got.exe, None);
+        assert_eq!(got.files, files);
+        assert!(!got.unpacked);
+        assert_eq!(std::fs::read(game.join("OldName.AppImage")).unwrap(), STAND_IN);
+        assert!(!d.join("lib/.staging").exists(), "nothing was unpacked");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn play_with_no_program_still_unpacks_a_real_appimage_an_older_launcher_left() {
+        let (d, mut lib) = place("old-image-play");
+        let image = d.join("lib/game/Game-x86_64.AppImage");
+        put_image(&image);
+        let g = Installed { id: "game".into(), name: "Game".into(), path: d.join("lib/game"), exe: None, files: vec!["Game-x86_64.AppImage".into()], sha256: "abc".into(), ..Default::default() };
+        lib.installed.insert(g.id.clone(), g);
+        let st = crate::tests::app_in(&d, lib);
+
+        let got = crate::in_plain_folder(&st, "game").unwrap();
+
+        assert_eq!(got.path, d.join("lib/game"));
+        assert_eq!(got.exe, Some(PathBuf::from("AppRun")));
+        assert!(d.join("lib/game/usr/bin/game").is_file());
+        assert!(!image.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_game_unpacked_before_plays_as_it_was() {
+        let (d, mut lib) = place("unpacked-play");
+        let game = d.join("lib/game");
+        std::fs::create_dir_all(game.join("usr/bin")).unwrap();
+        std::fs::write(game.join("AppRun"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(game.join("usr/bin/game"), b"\x7fELF game").unwrap();
+        let g = Installed { id: "game".into(), name: "Game".into(), path: game.clone(), exe: None, files: vec!["AppRun".into(), "usr/bin/game".into()], unpacked: true, ..Default::default() };
+        lib.installed.insert(g.id.clone(), g);
+        let st = crate::tests::app_in(&d, lib);
+        for exe in [Some(PathBuf::from("AppRun")), None] {
+            st.lib.lock().unwrap().installed.get_mut("game").unwrap().exe = exe.clone();
+            let got = crate::in_plain_folder(&st, "game").unwrap();
+            assert_eq!(got.path, game);
+            assert_eq!(got.exe, exe);
+            assert!(got.unpacked);
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

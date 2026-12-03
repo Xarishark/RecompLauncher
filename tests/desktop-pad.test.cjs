@@ -28,16 +28,18 @@ function desktop(focused = false) {
   const root = { id: 'app', querySelectorAll: () => [button], contains: el => el === button };
   const main = { contains: el => el === button, getBoundingClientRect: () => ({ top: 0, bottom: 500 }) };
   if (focused) document.activeElement = button;
-  const window = {};
+  const windowListeners = {};
+  const window = { addEventListener: (name, fn) => { windowListeners[name] = fn; } };
   const ctx = vm.createContext({
     window, document, SU: {}, S: { back: [], view: 'home' },
     $: selector => selector === '#app' ? root : selector === '#main' ? main : null,
     $$: () => [], MutationObserver: class { observe() {} },
     getComputedStyle: () => ({ visibility: 'visible' }), performance: { now: () => 1000 },
     calm: () => true, setTimeout: () => {}, requestAnimationFrame: () => {},
+    MouseEvent: class { constructor(type) { this.type = type; } },
   });
   vm.runInContext(app.slice(start, end), ctx);
-  return { window, document, body, button, listeners, get clicks() { return clicks; } };
+  return { window, windowListeners, document, body, button, listeners, get clicks() { return clicks; } };
 }
 
 test('A does not focus a desktop control before directional input', () => {
@@ -71,10 +73,54 @@ test('mouse movement disarms A until another direction is pressed', () => {
   assert.equal(d.clicks, 1);
 });
 
+test('losing window focus disarms A until another direction is pressed', () => {
+  const d = desktop();
+  d.window.deskPad('down');
+  d.window.deskPad('a');
+  assert.equal(d.clicks, 1);
+  d.windowListeners.blur();
+  d.window.deskPad('a');
+  assert.equal(d.clicks, 1);
+  d.window.deskPad('down');
+  d.window.deskPad('a');
+  assert.equal(d.clicks, 2);
+});
+
+test('losing window focus removes the controller highlight', () => {
+  const d = desktop();
+  d.window.deskPad('down');
+  assert.ok(d.button.classList.contains('pad-focus'));
+  d.windowListeners.blur();
+  assert.equal(d.body.classList.contains('pad-nav'), false);
+  assert.equal(d.button.classList.contains('pad-focus'), false);
+});
+
 test('A can activate a dialog without first navigating the desktop', () => {
   const d = desktop(true);
   d.document.querySelectorAll = selector => selector === '.scrim, .oob' ? [d.dialog] : [];
   d.dialog = { id: 'dialog', querySelectorAll: () => [d.button], contains: el => el === d.button };
   d.window.deskPad('a');
   assert.equal(d.clicks, 1);
+});
+
+function onAGame(d) {
+  const menus = [];
+  d.button.closest = selector => selector === '[data-id]' ? d.button : null;
+  d.button.dispatchEvent = event => { menus.push(event.type); return true; };
+  return menus;
+}
+
+test('X does not open a pre-focused game\'s menu before directional input', () => {
+  const d = desktop(true);
+  const menus = onAGame(d);
+  d.window.deskPad('x');
+  assert.deepEqual(menus, []);
+});
+
+test('directional input lets X open the highlighted game\'s menu', () => {
+  const d = desktop();
+  const menus = onAGame(d);
+  d.window.deskPad('down');
+  d.window.deskPad('x');
+  assert.deepEqual(menus, ['contextmenu']);
 });

@@ -21,6 +21,8 @@
     return TABS.filter(([k]) => k === 'settings' || k === 'home' || k === 'library' || !hide.has(k)).sort((a, b) => rank(a[0]) - rank(b[0]));
   };
   const SX = 96; // the side margin, in stage pixels
+  // Android: no desktop view to go back to, and no PC-only settings (see pageSettings).
+  const android = () => S.os === 'android';
   const MARK = '<svg viewBox="0 0 256 256" aria-hidden="true"><defs><linearGradient id="tvm" x1="0" y1="38" x2="0" y2="218" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#34f2e8"/><stop offset="1" stop-color="#377bb6"/></linearGradient></defs><g fill="url(#tvm)" transform="translate(4 -2)"><path d="M40 40H88V168H116L64 220L12 168H40Z"/><path d="M104 40H172L216 84V116L180 152H104V116H164L180 100V92L164 76H104Z"/><path d="M132 168H184L236 220H184Z"/></g></svg>';
   const ICON = {
     plus: '<path d="M12 5v14M5 12h14"/>',
@@ -31,7 +33,9 @@
     cloud: '<path d="M7 18a4.5 4.5 0 0 1-.6-9 6 6 0 0 1 11.5 1.6A3.8 3.8 0 0 1 17.5 18z"/>',
     user: '<circle cx="12" cy="8.5" r="3.6"/><path d="M4.8 20a7.2 7.2 0 0 1 14.4 0"/>',
     check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
-    close: '<path d="m6 6 12 12M18 6 6 18"/>',
+    // A list with one item ticked: cloud saves for only the games picked (account.js cloudAllChoices).
+    picklist: '<path d="M10 6.5h10M10 12h10M10 17.5h10"/><path d="m3.5 6.5 1.5 1.5 2.5-3"/><circle cx="5.2" cy="12" r=".6"/><circle cx="5.2" cy="17.5" r=".6"/>',
+    close:'<path d="m6 6 12 12M18 6 6 18"/>',
     shot: '<rect x="3" y="6" width="18" height="14" rx="2"/><path d="M8 6l1.5-2h5L16 6"/><circle cx="12" cy="13" r="3.5"/>',
     puzzle: '<path d="M9 4h4v2.5a1.5 1.5 0 0 0 3 0V4h4v6h-2.5a1.5 1.5 0 0 0 0 3H20v7h-6v-2.5a1.5 1.5 0 0 0-3 0V20H4v-6h2.5a1.5 1.5 0 0 0 0-3H4V4z"/>',
     more: '<circle cx="5" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="19" cy="12" r="1.6" fill="currentColor"/>',
@@ -43,6 +47,11 @@
     folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
     openfolder: '<path d="M3 17.5V7.5A1.5 1.5 0 0 1 4.5 6H9l2 2h7.5A1.5 1.5 0 0 1 20 9.5V11"/><path d="M3 17.5 5.4 12a1.5 1.5 0 0 1 1.4-1H21a1 1 0 0 1 .9 1.4l-2.3 5.7a1.5 1.5 0 0 1-1.4.9H4.5A1.5 1.5 0 0 1 3 17.5z"/>',
     bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.9 1.9 0 0 0 3.4 0"/>',
+    heart: '<path d="M12 20.3s-7.8-4.6-7.8-10.2A4.4 4.4 0 0 1 12 7.3a4.4 4.4 0 0 1 7.8 2.8c0 5.6-7.8 10.2-7.8 10.2z"/>',
+    star: '<path d="m12 3.5 2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"/>',
+    // The GitHub mark (drawn on a 16-point grid, so scaled up), filled rather than outlined.
+    github: '<path transform="scale(1.5)" fill="currentColor" stroke="none" d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.23-.6-.8-1.23-.79-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"/>',
+    heartOn: '<path d="M12 20.3s-7.8-4.6-7.8-10.2A4.4 4.4 0 0 1 12 7.3a4.4 4.4 0 0 1 7.8 2.8c0 5.6-7.8 10.2-7.8 10.2z" fill="currentColor"/>',
     stop: '<path d="m6 6 12 12M18 6 6 18"/>',
     gear: '<circle cx="12" cy="12" r="3"/><path d="M12 3v2.5M12 18.5V21M3 12h2.5M18.5 12H21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M5.6 18.4l1.8-1.8M16.6 7.4l1.8-1.8"/>',
     chevL: '<path d="m15 5-7 7 7 7"/>',
@@ -116,12 +125,32 @@
   // ---------- the stage ----------
   // A bigger stage makes everything smaller on screen.
   const SIZES = { small: [2400, 1350], medium: [2133, 1200], large: [1920, 1080] };
+  // A phone held sideways is about 400 points tall: the TV stage would shrink its words to a few
+  // points, so Auto draws a little bigger there, and Smaller, Medium and Larger are steps around
+  // that (the TV's steps would all be smaller than Auto on a phone).
+  const PHONE = [1600, 900];
+  const PHONE_SIZES = { small: [1840, 1035], medium: PHONE, large: [1480, 832] };
   function stageSize() {
     let k = S.settings.tv_size;
+    if (android() && Math.min(innerWidth, innerHeight) < 600) return PHONE_SIZES[k] || PHONE;
     if (!SIZES[k]) { const w = screen.width * (devicePixelRatio || 1); k = w >= 3000 ? 'small' : w >= 2200 ? 'medium' : 'large'; }
     return SIZES[k];
   }
   const stage = () => $('.tv-stage:not(.leaving)', root);
+  // Android draws the stage zoomed rather than scaled, where its web engine measures a zoomed page
+  // the way it measures a scaled one (Chrome 128 and newer): boxes in the screen's pixels.
+  const engine = Number((/Chrome\/(\d+)/.exec(navigator.userAgent) || [])[1]) || 0;
+  const zoomed = () => android() && engine >= 128;
+  // Android: the camera hole. The window reaches under it, so the backdrop fills the screen, and the
+  // page's side margins grow by its size instead (--cut, in the stage's pixels; the same on both
+  // sides, so the page stays centred whichever way the phone is turned).
+  const CUT = { side: 0 };
+  async function readCut() {
+    if (!android()) return;
+    try { const e = await invoke('android_insets'); CUT.side = Math.max(Number(e.left) || 0, Number(e.right) || 0); } catch (e) { return; }
+    fit();
+  }
+  window.tvInsets = () => { if (TV.on) readCut(); };
   function fit() {
     const st = stage();
     if (!st) return;
@@ -136,7 +165,25 @@
     st.style.width = W + 'px';
     st.style.height = H + 'px';
     st.style.setProperty('--H', H + 'px');
-    st.style.transform = `translate(-50%, -50%) scale(${k})`;
+    st.style.setProperty('--cut', CUT.side ? Math.ceil(CUT.side / k) + 'px' : '0px');
+    // Under the full 1920 width (a phone or small tablet held sideways) the bar tightens up so every
+    // section's name stays on one line.
+    st.classList.toggle('narrow', W < 1800);
+    // A short stage (a phone held sideways): Home's title, buttons and dock are drawn a size down so
+    // they all fit under the bar.
+    st.classList.toggle('short', H < 1000);
+    st.classList.toggle('shorter', H < 880);
+    // Cover Flow and its caption take about 800 of the stage's height under the bar; on a shorter
+    // stage (a phone held sideways, or Larger) the whole row is drawn down to fit, never cut.
+    st.style.setProperty('--fk', Math.min(1, Math.max(0.5, (H - 256) / 800)).toFixed(3));
+    TV.h = H;
+    if (zoomed()) {
+      // Laid out and painted at the screen's own pixels (sharp words, and no big picture of the
+      // page to stretch and draw again while it moves), as the phone layout is.
+      st.style.left = st.style.top = '0';
+      st.style.transform = 'none';
+      st.style.zoom = String(k);
+    } else st.style.transform = `translate(-50%, -50%) scale(${k})`;
     TV.k = k;
     TV.w = W;
     root.style.setProperty('--k', k);
@@ -191,15 +238,27 @@
   // Into Big Picture: the launcher fades to dark first, the window goes full screen behind the
   // dark, and only then the start-up begins, so the resize never shows.
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  // A phone has its own Big Picture mode, made for its screen and for fingers as well as a controller
+  // (phone.js). A tablet, a handheld with a controller built in, and Android TV have this one.
+  const phoneBp = () => (android() && touchHere() && droidPhone() && window.phoneBp) || null;
   async function enter() {
+    if (phoneBp()) return phoneBp().enter(padHere());
     if (TV.on) return;
     TV.on = true;
     TV.booting = true;
+    hookAndroidBack();
     TV.enteredAt = performance.now();
     root.innerHTML = '';
     root.hidden = false;
     root.classList.add('tv-cover');
     await wait(still() ? 0 : 240);
+    // On Android it takes over from the phone layout once the dark is over it, and is drawn
+    // sideways: a tablet held upright turns behind the dark, and Big Picture starts once it has.
+    if (android()) {
+      if (window.phoneLeave) window.phoneLeave();
+      invoke('android_orientation', { landscape: true }).catch(() => {});
+      if (window.screenSettle) await window.screenSettle(true, 160);
+    }
     document.body.classList.add('tv-on');
     // Full screen on the monitor picked in Settings; where that can't be done, full screen where the
     // window is, as before there was a choice.
@@ -211,11 +270,38 @@
     await wait(160);
     root.classList.remove('tv-cover');
     boot();
+    readCut();
   }
   async function leave() {
+    // Android has no desktop view: out of Big Picture is the phone layout (phone.js), on a touch screen.
+    // The dark comes over Big Picture first, the phone layout is drawn under it and the screen turns
+    // back, and the dark lifts once it has settled.
+    if (android()) {
+      if (!touchHere() || root.classList.contains('out')) return;
+      // Full on a phone is for while it's up: once out of it, a controller brings the phone's own Big
+      // Picture back rather than Full again (the pick goes back to the device's own, droidPhone).
+      if ((S.settings.ui || {}).bp_style === 'full' && droidPhoneSized()) saveUi({ bp_style: null }, true).catch(() => {});
+      root.classList.add('tv-cover', 'out');
+      await wait(still() ? 0 : 220);
+      TV.on = false;
+      unwatchNav();
+      root.innerHTML = '';
+      document.body.classList.remove('tv-on');
+      if (window.startPhone) window.startPhone();
+      if (window.screenSettle) await window.screenSettle(null, 480);
+      root.style.transition = 'opacity .26s ease';
+      root.style.opacity = '0';
+      await wait(still() ? 0 : 270);
+      root.hidden = true;
+      root.classList.remove('tv-cover', 'out');
+      root.style.transition = '';
+      root.style.opacity = '';
+      return;
+    }
     root.classList.add('tv-cover', 'out');
     await wait(still() ? 0 : 220);
     TV.on = false;
+    unwatchNav();
     root.innerHTML = '';
     document.body.classList.remove('tv-on');
     try { await W.setFullscreen(false); } catch (e) { /* fine */ }
@@ -246,6 +332,9 @@
   // A redraw from outside (a download's scan result came in): only on Downloads, keeping focus.
   window.tvRedraw = () => { if (TV.on && TV.view === 'downloads' && !TV.sheet) draw(true); };
   window.startTV = enter;
+  // For test control (src-tauri/src/test_control): Big Picture's own page, and a way back out.
+  window.tvWhere = () => ({ view: TV.view, arg: TV.arg == null ? null : TV.arg, starting: !!TV.booting });
+  window.leaveTV = leave;
 
   function boot() {
     sfx('boot');
@@ -265,7 +354,11 @@
   }
 
   // ---------- pieces ----------
-  const heroOf = (a) => (a ? media(thumbOf(a.hero || a.cover, 960)) : '');
+  // Full-screen art keeps its original resolution; the site's thumbnails stop at 960 pixels.
+  const heroOf = (a) => (a ? media(a.hero || a.cover) : '');
+  // A wide card's picture (420 wide on the stage). On a phone or tablet it's sized for the screen
+  // as the stage is scaled (sharpOf), which is often a smaller copy that decodes far quicker.
+  const wideArt = (a) => (!a || !(a.hero || a.cover) ? '' : media(android() ? sharpOf(a.hero || a.cover, 460 * (TV.k || 1)) : thumbOf(a.hero || a.cover, 960)));
   // ---------- colour from the cover ----------
   // Each game's cover gives the page its colours: a light accent (buttons, the line over the
   // title, the glow) and a deep shade that tints the backdrop. Worked out once per cover from a
@@ -351,23 +444,25 @@
   function card(a, key, sub) {
     const g = S.library[a.id];
     return `<button type="button" class="tv-card" data-f data-key="${key}" data-hero="${esc(a.id)}" data-go-game="${esc(a.id)}">
-      <span class="ph">${esc(a.name)}</span>${a.hero || a.cover ? `<img src="${esc(heroOf(a))}" alt="">` : ''}
+      <span class="ph">${esc(a.name)}</span>${a.hero || a.cover ? `<img src="${esc(wideArt(a))}" alt="">` : ''}
       ${S.running.has(a.id) ? `<span class="tv-badge">${esc(t('Playing'))}</span>` : S.updates[a.id] ? `<span class="tv-badge">${esc(t('Update'))}</span>` : sreqBadge(a)}
       <span class="cap"><b>${esc(a.name)}</b><span>${esc(sub != null ? sub : g ? timeLine(g) : a.game || '')}</span></span></button>`;
   }
 
   // A cover, with its name under it.
-  function poster(a, key, sub, rank) {
+  function poster(a, key, sub, rank, move) {
     const st = status(a), j = S.jobs[a.id];
     const vers = TV.view !== 'library' && !j && verGroup(a);
     // One label: with a versions count on the poster, Setup Required stays on the game's page.
-    const badge = st === 'update' ? `<span class="tv-badge">${esc(t('Update'))}</span>` : st === 'running' ? `<span class="tv-badge">${esc(t('Playing'))}</span>` : st === 'soon' ? `<span class="tv-badge soon">${notifyOn(a.id) ? svg('bell', 15) : ''}${esc(t('Soon'))}</span>` : (vers ? '' : sreqBadge(a)) || (st === 'installed' && TV.view !== 'library' && !String(key).startsWith('c:') ? `<span class="tv-badge left${rank ? ' low' : ''}">${esc(t('Installed'))}</span>` : '');
-    const rk = rank ? `<span class="tv-rank">#${fmtNum(rank)}</span>` : '';
+    const badge = st === 'update' ? `<span class="tv-badge">${esc(t('Update'))}</span>` : st === 'uninstalling' ? `<span class="tv-badge">${esc(t('Uninstalling…'))}</span>` : st === 'running' ? `<span class="tv-badge">${esc(t('Playing'))}</span>` : st === 'soon' ? `<span class="tv-badge soon">${savedSoon(a) ? svg('heartOn', 15) : ''}${esc(t('Soon'))}</span>` : (vers ? '' : sreqBadge(a)) || (st === 'installed' && TV.view !== 'library' && !String(key).startsWith('c:') ? `<span class="tv-badge left">${esc(t('Installed'))}</span>` : '');
+    // A chart's rank: a plain number in a square, gold for the top three, like the website.
+    const rk = rank ? `<span class="tv-rank${rank <= 3 ? ' top' : ''}">${fmtNum(rank)}</span>` : '';
+    // Like the site, the chart's covers show only the rank and its change: no other tags.
     // Only Easy Setup and the versions count on a card (icons when both); Great on Deck and the
     // project's state are on the game's page.
-    const easy = !j && !S.library[a.id] && turnkey(a) ? `<span class="tv-easyb${vers ? ' ico' : ''}" title="${esc(t('Easy Setup'))}" aria-label="${esc(t('Easy Setup'))}">${svg('disc', 16)}${vers ? '' : esc(t('Easy Setup'))}</span>` : '';
+    const easy = !rank && !j && !S.library[a.id] && easyTag(a) ? `<span class="tv-easyb${vers ? ' ico' : ''}" title="${esc(t('Easy Setup'))}" aria-label="${esc(t('Easy Setup'))}">${svg('disc', 16)}${vers ? '' : esc(t('Easy Setup'))}</span>` : '';
     return `<div class="tv-cell">${a.cover ? `<span class="aura" style="background-image:url('${cssUrl(media(thumbOf(a.cover, 400)))}')"></span>` : ''}<button type="button" class="tv-poster${coverLabelPush(a)}" data-f data-key="${key}" data-hero="${esc(a.id)}" data-go-game="${esc(a.id)}" aria-label="${esc(a.name)}">
-      <span class="ph">${esc(a.name)}</span>${a.cover ? `<img src="${esc(media(thumbOf(a.cover, 400)))}" alt="" loading="lazy" decoding="async">` : ''}${coverLabel(a)}${rk}${badge}${easy}${TV.view !== 'library' && !j && verGroup(a) ? `<span class="tv-vers">${svg('layers', 18)}${fmtNum(verGroup(a).list.length)}</span>` : ''}${j ? `<span class="tv-pbar"><i data-prog-bar="${esc(a.id)}" style="width:${pct(j)}%"></i></span>` : ''}</button>
+      <span class="ph">${esc(a.name)}</span>${a.cover ? `<img src="${esc(media(thumbOf(a.cover, 400)))}" alt="" loading="lazy" decoding="async">` : ''}${coverLabel(a)}${rk}${rank ? '' : badge}${easy}${rank ? (j ? '' : move || '') : TV.view !== 'library' && !j && verGroup(a) ? `<span class="tv-vers">${svg('layers', 18)}${fmtNum(verGroup(a).list.length)}</span>` : ''}${j ? `<span class="tv-pbar"><i data-prog-bar="${esc(a.id)}" style="width:${pct(j)}%"></i></span>` : ''}</button>
       <span class="tv-name">${esc(a.name)}${(devOf(a) || {}).verified ? TICK(18) : ''}</span>${sub ? `<span class="tv-sub">${esc(sub)}</span>` : ''}</div>`;
   }
 
@@ -407,6 +502,26 @@
     sheet(title, items, 'where', `<h3>${esc(title)}</h3><p class="tv-sreq-p dim">${esc(t('Each game gets its own folder in your Recomp Library. Updates always go to the same place, and you can move a game to another drive later.'))}</p>`);
     return true;
   };
+  // Which build of a release to install (app.js pickBuild), as a sheet: the desktop's dialog has
+  // no way to move between its buttons with a controller, so only the highlighted one could be picked.
+  window.tvPickBuild = (id, builds, current, go) => {
+    if (!TV.on) return false;
+    const a = byId(id) || { name: id };
+    // Kinds of build (a Linux folder, a Windows zip): each says its kind, the usual one marked.
+    // Builds of one kind (one per region): just their names.
+    const kinds = new Set(builds.map((b) => b.label)).size > 1;
+    const pick = (name) => { go(name); draw(true); };
+    const items = builds.map((b) => ({ label: kinds ? t(b.label) : b.name, sub: kinds ? b.name : '', tag: kinds && b.best ? t('Usual') : '', icon: 'down', run: () => pick(b.name) }));
+    items.push({ label: t('Cancel'), icon: 'chevL', gap: true, run: () => {} });
+    const say = kinds ? t('This release comes in more than one kind of build. The usual one works for most players. You can switch later in its Manage tab.') : t('This release comes in more than one build, often one for each region. Pick the one that matches your copy of the game. You can switch later in its Manage tab.');
+    const title = tf('Which Version of {name}?', { name: a.name });
+    sheet(title, items, 'where', `<h3>${esc(title)}</h3><p class="tv-sreq-p dim">${esc(say)}</p>`);
+    // Start on the build it has now (Change Build), else the usual one, as the desktop lights it.
+    const lit = builds.findIndex((b) => b.name === current);
+    const start = lit >= 0 ? lit : kinds ? builds.findIndex((b) => b.best) : -1;
+    if (start > 0) focus($(`[data-sheet="${start}"]`, root), true);
+    return true;
+  };
   // A game whose folder isn't there (app.js missingModal), as a sheet for the controller.
   window.tvMissing = (id) => {
     if (!TV.on) return false;
@@ -435,35 +550,51 @@
     sheet('', [
       { label: t('Don\'t Share'), sub: t('Nothing is sent'), icon: 'close', run: () => set(false, false) },
       { label: t('Share Anonymous Stats'), sub: t('When the launcher is open and which recomps are played, under a random ID'), icon: 'check', run: () => set(false, true) },
-      { label: t('Share Both'), sub: t('Also your PC\'s parts and what went wrong when a game crashes. No names, no files.'), icon: 'check', run: () => set(true, true) },
+      { label: t('Share Both'), sub: S.os === 'android' ? t('Also your device\'s model and what went wrong when a game crashes. No names, no files.') : t('Also your PC\'s parts and what went wrong when a game crashes. No names, no files.'), icon: 'check', run: () => set(true, true) },
     ], 'tv-ask', head);
     return true;
   };
+  // Cloud saves for every game, asked once after signing in (account.js askCloudAll): true,
+  // false, or null when closed without an answer.
+  window.tvCloudAll = (title, lead, choices) => new Promise((res) => {
+    const show = () => {
+      if (!TV.on) return res(null);
+      if (TV.booting || TV.flying || !stage() || TV.sheet) return setTimeout(show, 400);
+      let done = false;
+      const fin = (v) => { if (!done) { done = true; res(v); } };
+      const head = `<h3>${esc(title)}</h3><p class="tv-sh-p">${esc(lead)}</p>`;
+      const items = choices.map((c) => ({ label: c.label, tag: c.tag, sub: c.sub, icon: c.tvIcon, run: () => fin(c.v) }));
+      sheet('', items, 'tv-ask', head);
+      TV.sheet.onClose = () => setTimeout(() => fin(null), 0);
+    };
+    show();
+  });
   window.tvSetupReq = (id) => {
     if (!TV.on) return false;
     if (TV.booting || TV.flying || !stage()) { setTimeout(() => window.tvSetupReq(id), 300); return true; }
     tvSetupReq(id);
     return true;
   };
-  function mainButton(a, key) {
+  // `want`: the game's page, where Save (Coming Soon) and Add to Library carry how many want it (wantTag in app.js).
+  function mainButton(a, key, want = false) {
     const st = status(a), id = a.id;
+    const wants = () => (want && !a.custom ? wantTag(wantCount(id)) : '');
     switch (st) {
       case 'running': return btn(key, 'resume', esc(t('Back to the game')), { cls: 'main', id, g: 'a' });
+      case 'uninstalling': return `<button type="button" class="tv-btn" data-f data-key="${key}" disabled><span>${esc(t('Uninstalling…'))}</span></button>`;
       case 'settingup': {
         const sj = S.setupJobs && (S.setupJobs[id] || S.setupJobs[parentId(id)]);
-        if (sj) {
-          const p = Math.min(100, Math.max(0, Math.round((sj.pct || 0) * 100)));
-          return btn(key, 'setup-reopen', esc(tf('Setting up {pct}%', { pct: p })), { cls: 'main', id, g: 'a' });
-        }
+        // Said as on the desktop's game page and Downloads: "Building the game · 42%".
+        if (sj) return btn(key, 'setup-reopen', esc(setupLine(sj)), { cls: 'main', id, g: 'a' });
         return `<button type="button" class="tv-btn" data-f data-key="${key}" disabled><span>${esc(t('Its setup is open'))}</span></button>`;
       }
       case 'busy': return `<button type="button" class="tv-btn wide" data-f data-key="${key}" data-tvact="cancel" data-id="${esc(id)}">${glyph('a', 'tv-keyg')}${progress(id)}</button>`;
       case 'paused': return btn(key, 'dl-resume', esc(t('Resume')), { cls: 'main', id, g: 'a' });
       case 'update': return btn(key, 'install', esc(t('Update now')), { cls: 'main', id, g: 'a' });
-      case 'installed': { if (setupDue(a)) return btn(key, 'setupreq', esc(t('Set Up')), { cls: 'main warn', id, g: 'a' }); return easyNotReady(id) ? btn(key, 'setup', esc(t('Easy Setup')), { cls: 'main easy', id, g: 'a' }) : btn(key, 'play', esc(isServer(byId(id) || { id }) ? t('Start Server') : t('Play')), { cls: 'main', id, g: 'a' }); }
-      case 'soon': return a.custom ? `<button type="button" class="tv-btn" data-f data-key="${key}" disabled><span>${esc(t('Coming soon'))}</span></button>` : notifyOn(id) ? btn(key, 'notify', esc(t('We\'ll Email You')), { cls: 'notify-on', id, icon: 'bell' }) : btn(key, 'notify', esc(t('Notify Me')), { cls: 'main', id, icon: 'bell' });
+      case 'installed': { return easyNotReady(id) ? btn(key, 'setup', esc(t('Easy Setup')), { cls: 'main easy', id, g: 'a' }) : btn(key, 'play', esc(isServer(byId(id) || { id }) ? t('Start Server') : t('Play')), { cls: 'main', id, g: 'a' }); }
+      case 'soon': return a.custom ? `<button type="button" class="tv-btn" data-f data-key="${key}" disabled><span>${esc(t('Coming soon'))}</span></button>` : isSaved(id) ? btn(key, 'unsave', esc(t('Saved')) + wants(), { cls: 'save-on', id, icon: 'heartOn' }) : btn(key, 'addlib', esc(t('Save')) + wants(), { cls: 'main', id, icon: 'heart' });
       case 'nobuild': return `<button type="button" class="tv-btn" data-f data-key="${key}" disabled><span>${esc(tf('No {os} version yet', { os: OS_NAME[S.os] }))}</span></button>`;
-      default: return isSaved(id) ? btn(key, 'install', esc(turnkey(a) ? t('Easy Setup') : t('Install')), { cls: turnkey(a) ? 'main easy' : 'main', id, g: 'a' }) : btn(key, 'addlib', esc(t('Add to Library')), { cls: 'main', id, g: 'a' });
+      default: return isSaved(id) ? btn(key, 'install', esc(turnkey(a) ? t('Easy Setup') : t('Install')), { cls: turnkey(a) ? 'main easy' : 'main', id, g: 'a' }) : btn(key, 'addlib', esc(t('Add to Library')) + wants(), { cls: 'main', id, g: 'a' });
     }
   }
 
@@ -517,40 +648,148 @@
     const link = httpsOnly(n.link);
     return `<div class="tv-notes"><div class="tv-tnote ${esc(n.tone || 'cyan')}" role="note"><div class="tn-top"><span class="tn-l">RecompLauncher</span><button type="button" class="tv-btn sm tv-tnote-x" data-f data-key="note:x:${esc(n.id)}" data-tvact="notex" data-n="${esc(n.id)}" aria-label="${esc(t('Close'))}">${svg('stop', 20)}</button></div><p dir="auto">${esc(n.body)}</p>${link ? `<div class="tn-acts"><button type="button" class="tv-btn sm" data-f data-key="note:l:${esc(n.id)}" data-tvact="noteurl" data-url="${esc(link)}"><span>${esc(n.linkText || t('Learn More'))}</span></button></div>` : ''}</div></div>`;
   }
+  // Big Picture's own rows, each under the name the website's Home page list uses for the desktop
+  // row it matches (admin: Launcher > Home page), in the order they come without that list.
+  // Jump back in is the row of your games when the dock shows your pinned ones.
+  const TV_HOME_ROWS = ['played', 'favs', 'found', 'ready', 'easy', 'news', 'updated', 'follow', 'new', 'trend'];
+  // What goes under the dock, top to bottom: the website's list when there is one (the same one the
+  // desktop's Home follows: its order, its hidden rows, its info boxes and banners), else the order above.
+  function tvHomeRows(d, games) {
+    const byRow = {
+      played: () => {
+        const mine = d.kind === 'pinned' ? recent().map((x) => x.a) : [];
+        return mine.length ? row('cont', t('Continue playing'), mine.slice(0, 14).map((a) => poster(a, 'c2:' + a.id, timeLine(S.library[a.id]))).join('')) : '';
+      },
+      favs: () => {
+        const fav = favs().map((id) => libApp(S.library[id]));
+        return fav.length ? row('favs', t('Favorites'), fav.slice(0, 14).map((a) => poster(a, 'fv:' + a.id)).join('')) : '';
+      },
+      // With nothing found and no folder picked yet, the same box as the desktop's: what the scan
+      // does, and a button to pick a folder.
+      found: () => {
+        const owned = foundInFolders();
+        if (owned.length) return row('own', t('Found in your folders'), owned.slice(0, HOME_ROW).map((a) => poster(a, 'o:' + a.id, t('You have it'))).join(''));
+        // A phone doesn't run games from ROM folders: no box there.
+        return (S.settings.rom_dirs || []).length || S.os === 'android' ? '' : tvFoundBox();
+      },
+      ready: () => {
+        const ready = oneEach(games.filter(easyTag).sort(byNew), true);
+        return ready.length >= 4 ? row('ready', t('Ready to Play'), ready.slice(0, 14).map((a) => poster(a, 'r:' + a.id)).join('')) : '';
+      },
+      easy: () => {
+        const disc = oneEach(games.filter((a) => S.easy.has(a.parent || a.id) && easyTag(a) && !haveAny(a)));
+        return disc.length >= 2 ? row('disc', t('Drop in Your Copy'), disc.slice(0, HOME_ROW).map((a) => poster(a, 'e:' + a.id, t('Easy Setup'))).join('')) : '';
+      },
+      news: () => {
+        const news = (S.news || []).filter((x) => byId(x.id) || S.library[x.id]).slice(0, 8);
+        return news.length ? row('news', t('What\'s new for your games'), news.map((x) => card(byId(x.id) || { id: x.id, name: x.name }, `w:${x.id}:${x.tag}`, `${x.title.startsWith(x.name) ? x.tag : x.title} · ${date(x.date)}`)).join('')) : '';
+      },
+      updated: () => {
+        const upd = recentlyUpdated(games).slice(0, 14);
+        return upd.length ? row('upd', t('Recently updated'), upd.map((a) => poster(a, 'u:' + a.id, tf('Updated {when}', { when: ago(Date.parse(a.released) / 1000) }))).join('')) : '';
+      },
+      follow: () => {
+        if (!follows().length) return '';
+        const mine = oneEach(games.filter((a) => a.dev && follows().includes(a.dev)).sort(byNew), true);
+        return mine.length ? row('follow', t('From developers you follow'), mine.slice(0, 14).map((a) => poster(a, 'fl:' + a.id, (devOf(a) || {}).name || a.author || '')).join('')) : '';
+      },
+      new: () => row('new', t('Just added'), turnkeyFirst(oneEach([...games].sort(byNew), true).slice(0, 14)).map((a) => poster(a, 'n:' + a.id)).join('')),
+      // This week's chart when it's in (each version on its own, with the chart's ranks), else the most played.
+      trend: () => {
+        const trend = trendList(pool());
+        if (trend.length) return row('trend', t('Trending This Week'), trend.slice(0, 14).map(({ a, e }) => poster(a, 'tr:' + a.id, byLine(a), Number(e.rank), trendChip(e, 'tv-move'))).join(''));
+        if (d.kind === 'top') return '';
+        return row('top', t('Most played'), turnkeyFirst(oneEach(pool().filter(notPC).sort(byDl)).slice(0, 14)).map((a) => poster(a, 't:' + a.id)).join(''));
+      },
+    };
+    const plan = S.home ? homePlan(S.home) : TV_HOME_ROWS.map((id) => ({ k: 'row', id }));
+    // Android while it's for testers only: why the list is empty, and Sign In when that's the fix.
+    if (S.listGate) plan.unshift({ k: 'gate' });
+    return plan.map((x) => {
+      if (x.k === 'gate') return tvGateBox();
+      if (x.k === 'row') return byRow[x.id] ? byRow[x.id]() : '';
+      if (x.k === 'banner') return tvHomeBanner(x);
+      if (x.k === 'box') return tvHomeBox(x);
+      return '';
+    });
+  }
+  function tvGateBox() {
+    const add = S.account && S.account.signedIn ? '' : `<div class="tv-acts"><button type="button" class="tv-btn sm" data-f data-key="gate:in" data-tvact="signin"><span>${esc(t('Sign in'))}</span></button></div>`;
+    return `<section class="tv-sec tv-hbox" data-sec="gate"><div class="tv-hbox-in"><span class="ic">${DISC_L}</span><div class="k"><b dir="auto">${esc(t('Android games'))}</b><p dir="auto">${esc(t(S.listGate))}</p></div>${add}</div></section>`;
+  }
+  // The desktop's "It finds the games you already have" box (foundCallout), as an info box.
+  function tvFoundBox() {
+    const add = `<div class="tv-acts"><button type="button" class="tv-btn sm" data-f data-key="found:add" data-tvact="romadd"><span>${esc(t('Add a folder'))}</span></button></div>`;
+    return `<section class="tv-sec tv-hbox" data-sec="found"><div class="tv-hbox-in"><span class="ic">${DISC_L}</span><div class="k"><b dir="auto">${esc(t('It finds the games you already have'))}</b><p dir="auto">${esc(t('Point the launcher at your ROM and disc image folders. It shows which have recomps and sets them up with your copy.'))}</p></div>${add}</div></section>`;
+  }
+  // An info box from the website's list, as wide as a row, in the player's language when it's
+  // translated (homeWord, as on the desktop). Its button and its close button (when
+  // it has them) are picked with the controller like any other; one with neither shows above the
+  // row under it (keepInView), since nothing in it can take the focus.
+  function tvHomeBox(x) {
+    if (!homeBoxShows(x)) return '';
+    const id = String(Number(x.id) || 0);
+    const title = homeWord(x, 'title'), text = homeWord(x, 'text'), label = homeWord(x, 'btn');
+    const goBtn = homeBoxAct(x) ? `<button type="button" class="tv-btn sm" data-f data-key="hb:${id}:go" data-tvact="hbgo" data-id="${id}"><span>${esc(label)}</span></button>` : '';
+    const close = x.close ? `<button type="button" class="tv-btn sm tv-hbox-x" data-f data-key="hb:${id}:x" data-tvact="hbclose" data-id="${id}" aria-label="${esc(t('Close'))}">${svg('stop', 20)}</button>` : '';
+    const acts = goBtn || close ? `<div class="tv-acts">${goBtn}${close}</div>` : '';
+    const words = `${title ? `<b dir="auto">${esc(title)}</b>` : ''}${text ? `<p dir="auto">${esc(text)}</p>` : ''}`;
+    return `<section class="tv-sec tv-hbox${acts ? '' : ' still'}" data-sec="hb:${id}"><div class="tv-hbox-in"><span class="ic">${homeIcon(x.icon)}</span><div class="k">${words}</div>${acts}</div></section>`;
+  }
+  // A banner spot from the website's list: what's booked in it, as wide as a row. A opens it; its
+  // views and clicks count as on the desktop (sponsWatch, api/spons.php).
+  function tvHomeBanner(x) {
+    const sp = x && x.sp;
+    if (!sp || !sp.id || !sp.img || sponsOff()) return '';
+    const id = String(Number(sp.id) || 0);
+    const img = /^https?:/i.test(sp.img) ? sp.img : SITE + sp.img;
+    return `<section class="tv-sec tv-hban" data-sec="hbn:${id}"><button type="button" class="tv-spb" data-f data-key="hbn:${id}" data-tvact="spgo" data-id="${id}" data-sp="${id}" aria-label="${esc(sp.alt || '')}"><img src="${esc(media(img))}" alt="${esc(sp.alt || '')}" decoding="async"><span class="sp-tag">${esc(sp.house ? t('From us') : t('Sponsored'))}</span></button></section>`;
+  }
+  // The box behind a button, looked up again in the list (the page's own copy of it is never trusted).
+  const homeBoxOf = (id) => ((S.home && S.home.items) || []).find((x) => x && x.k === 'box' && String(Number(x.id) || 0) === String(id)) || null;
+  async function tvHomeBoxGo(id) {
+    const a = homeBoxAct(homeBoxOf(id));
+    if (!a) return;
+    sfx('select');
+    if (a.act === 'rom-add') { await addRomFolder(); return draw(true); }
+    if (a.act === 'go') return switchTo(a.view, 'in');
+    if (a.act === 'game') return go('game', a.id);
+    return invoke('open_url', { url: a.url }).catch(fail);
+  }
+  async function tvHomeBoxClose(id) {
+    const n = Number(id);
+    if (!n) return;
+    sfx('back');
+    // The focus goes on to what's under the box (or over it, when it was the last thing on Home).
+    const sec = $(`.tv-stage:not(.leaving) [data-sec="hb:${n}"]`, root);
+    const near = (el, way) => { for (let s = el && el[way]; s; s = s[way]) { const f = $('[data-f]', s); if (f) return f; } return null; };
+    const next = near(sec, 'nextElementSibling') || near(sec, 'previousElementSibling');
+    if (next) TV.focusKey = next.dataset.key;
+    await saveUi({ home_closed: [...homeClosed().filter((x) => x !== n), n].slice(-50) });
+    draw(true);
+  }
+
   function pageHome() {
     const d = dockList(), list = d.list;
     const sel = list.find((a) => a.id === TV.hero) || (TV.heroBelow && TV.hero ? libAppOf(TV.hero) : null) || list[0];
     TV.hero = sel ? sel.id : null;
-    const rows = [];
-    // Below the dock, a press of down away: the rest of Home.
-    if (d.kind === 'pinned') { const mine = recent().map((x) => x.a); if (mine.length) rows.push(row('cont', t('Continue playing'), mine.slice(0, 14).map((a) => poster(a, 'c2:' + a.id, timeLine(S.library[a.id]))).join(''))); }
-    const owned = foundInFolders();
-    if (owned.length) rows.push(row('own', t('Found in your folders'), owned.slice(0, HOME_ROW).map((a) => poster(a, 'o:' + a.id, t('You have it'))).join('')));
+    // Below the dock, a press of down away: the rest of Home, in the order set on the website.
     // As on the desktop: the rows list a multi-game recomp's games; the dock and the chart keep the recomp.
     const games = withGames(pool());
-    const disc = oneEach(games.filter((a) => S.easy.has(a.parent || a.id) && !haveAny(a)));
-    const ready = oneEach(games.filter(turnkey).sort(byNew), true);
-    if (ready.length >= 4) rows.push(row('ready', t('Ready to Play'), ready.slice(0, 14).map((a) => poster(a, 'r:' + a.id)).join('')));
-    if (disc.length >= 2) rows.push(row('disc', t('Drop in Your Copy'), disc.slice(0, HOME_ROW).map((a) => poster(a, 'e:' + a.id, t('Easy Setup'))).join('')));
-    const news = (S.news || []).filter((x) => byId(x.id) || S.library[x.id]).slice(0, 8);
-    if (news.length) rows.push(row('news', t('What\'s new for your games'), news.map((x) => card(byId(x.id) || { id: x.id, name: x.name }, `w:${x.id}:${x.tag}`, `${x.title.startsWith(x.name) ? x.tag : x.title} · ${date(x.date)}`)).join('')));
-    const upd = recentlyUpdated(games).slice(0, 14);
-    if (upd.length) rows.push(row('upd', t('Recently updated'), upd.map((a) => poster(a, 'u:' + a.id, tf('Updated {when}', { when: ago(Date.parse(a.released) / 1000) }))).join('')));
-    rows.push(row('new', t('Just added'), turnkeyFirst(oneEach([...games].sort(byNew), true).slice(0, 14)).map((a) => poster(a, 'n:' + a.id)).join('')));
-    // This week's chart when it's in (each version on its own, with the chart's ranks), else the most played.
-    const trend = trendList(pool());
-    if (trend.length) rows.push(row('trend', t('Trending This Week'), trend.slice(0, 14).map(({ a, e }) => poster(a, 'tr:' + a.id, trendLine(e, a), Number(e.rank))).join('')));
-    else if (d.kind !== 'top') rows.push(row('top', t('Most played'), turnkeyFirst(oneEach(pool().filter(notPC).sort(byDl)).slice(0, 14)).map((a) => poster(a, 't:' + a.id)).join('')));
+    const rows = tvHomeRows(d, games).filter(Boolean);
     // Covers: every game in the dock fits across, smaller when there are more of them. Wide
     // pictures: as many as fit, and the row slides.
     const wide = (S.settings.ui || {}).tv_dock === 'wide';
     const n = Math.max(1, list.length), avail = (TV.w || 1920) - SX * 2, gap = 22;
-    const w = wide ? Math.max(300, Math.min(400, Math.floor((avail - gap * (Math.min(n, 4) - 1)) / Math.min(n, 4)))) : Math.max(168, Math.min(224, Math.floor((avail - gap * (n - 1)) / n)));
+    // A short stage (a phone held sideways) has the height for smaller covers only: no taller than
+    // about two fifths of the room under the bar.
+    const short = (TV.h || 1080) < 1000, tall = Math.min(224, Math.floor(((TV.h || 1080) - 246) * 0.42 / 1.5));
+    const w = wide ? Math.max(short ? 260 : 300, Math.min(short ? 330 : 400, Math.floor((avail - gap * (Math.min(n, 4) - 1)) / Math.min(n, 4)))) : Math.max(Math.min(168, tall), Math.min(tall, Math.floor((avail - gap * (n - 1)) / n)));
     for (const a of list) preload(heroOf(a));
     const dock = list.map((a) => {
       const st = status(a), j = S.jobs[a.id];
       const badge = st === 'running' ? `<span class="tv-badge">${esc(t('Playing'))}</span>` : st === 'update' ? `<span class="tv-badge">${esc(t('Update'))}</span>` : '';
-      const pic = wide ? (a.hero || a.cover ? heroOf(a) : '') : a.cover ? media(thumbOf(a.cover, 400)) : '';
+      const pic = wide ? wideArt(a) : a.cover ? media(thumbOf(a.cover, 400)) : '';
       return `<button type="button" class="tv-dk${wide ? ' wide' : ''}${TV.sort && TV.sort.id === a.id ? ' moving' : ''}" data-f data-key="c:${esc(a.id)}" data-hero="${esc(a.id)}" data-dock="${esc(a.id)}" aria-label="${esc(a.name)}"><span class="ph">${esc(a.name)}</span>${pic ? `<img src="${esc(pic)}" alt="" decoding="async">` : ''}${wide ? `<span class="cap">${esc(a.name)}</span>` : ''}${badge}${j ? `<span class="tv-pbar"><i data-prog-bar="${esc(a.id)}" style="width:${pct(j)}%"></i></span>` : ''}${TV.sort && TV.sort.id === a.id ? `<span class="tv-mv">${svg('chevL', 26)}${svg('chevR', 26)}</span>` : ''}</button>`;
     }).join('');
     const label = d.kind === 'pinned' ? t('Pinned') : d.kind === 'mine' ? t('Continue playing') : d.kind === 'banner' ? t('Featured') : t('Most played recomps');
@@ -567,21 +806,19 @@
     const st = status(a), id = a.id;
     switch (st) {
       case 'running': return { label: t('Back to the game'), icon: 'play', run: () => invoke('resume_game').catch(fail) };
+      case 'uninstalling': return null;
       case 'busy': return { label: t('Cancel the download'), sub: progLabel(S.jobs[id])[0], icon: 'stop', run: () => cancelDownload(id) };
       case 'paused': return { label: t('Resume'), sub: progLabel(S.paused[id])[1], icon: 'down', run: () => resumeDl(id) };
       case 'update': return { label: t('Update now'), sub: S.updates[id] ? tf('{v} is out', { v: S.updates[id] }) : '', icon: 'refresh', run: () => updateGame(id).then(() => draw(true)) };
       case 'installed': {
-        if (setupDue(a)) return { label: t('Set Up'), sub: t('Setup Required'), icon: 'wrench', run: () => ((isInstallerApp(a) || installerDue(id)) ? installerModal(id) : tvSetupReq(id)) };
         if (easyNotReady(id)) return { label: t('Easy Setup'), sub: t('Pick your copy of the game'), icon: 'disc', run: () => tvSetup(id) };
         return { label: isServer(byId(id) || { id }) ? t('Start Server') : t('Play'), icon: 'play', play: true, run: () => playGame(id), sub: updateBuildDue(id) ? t('Needs a new build after the update') : '' };
       }
       case 'settingup': {
         const sj = S.setupJobs && (S.setupJobs[id] || S.setupJobs[parentId(id)]);
-        if (sj) {
-          const p = Math.min(100, Math.max(0, Math.round((sj.pct || 0) * 100)));
-          return { label: t('Setting up'), sub: `${p}%`, icon: 'disc', run: () => tvSetup(id) };
-        }
-        return null;
+        if (!sj) return null;
+        const sp = setupProg(sj);
+        return { label: sp.label, sub: sp.pct ? `${sp.pct}%` : '', icon: 'disc', run: () => tvSetup(id) };
       }
       case 'soon': case 'nobuild': return null;
       default: return isSaved(id) ? { label: t('Install'), sub: a.size || '', icon: 'down', run: () => startInstall(id).then(() => draw(true)) } : { label: t('Add to Library'), sub: t('Install it whenever you like'), icon: 'plus', run: () => addToLibrary(id).then(() => draw(true)) };
@@ -591,21 +828,23 @@
   function mainWords(a) {
     const st = status(a);
     if (st === 'busy') return progLabel(S.jobs[a.id])[0];
+    if (st === 'uninstalling') return t('Uninstalling…');
     if (st === 'soon') return t('Coming soon');
     if (st === 'nobuild') return tf('No {os} version yet', { os: OS_NAME[S.os] });
     if (st === 'settingup') {
       const sj = S.setupJobs && (S.setupJobs[a.id] || S.setupJobs[parentId(a.id)]);
-      if (sj) {
-        const p = Math.min(100, Math.max(0, Math.round((sj.pct || 0) * 100)));
-        return tf('Setting up {pct}%', { pct: p });
-      }
-      return t('Its setup is open');
+      return sj ? setupLine(sj) : t('Its setup is open');
     }
     const m = mainItem(a);
     return m ? m.label : t('Game page');
   }
+  // Why the site put it on the banner, with its fact ("Trending · No. 3 This Week").
+  function bannerWords(a) {
+    const k = window.bannerKick ? bannerKick(a.id) : { label: '' };
+    return k.label ? [k.label, k.fact].filter(Boolean).join(' · ') : '';
+  }
   function heroText(a, g, home) {
-    const kick = S.running.has(a.id) ? t('Playing now') : S.updates[a.id] ? t('Update ready') : g ? (g.last_played ? tf('Played {when}', { when: ago(g.last_played) }) : t('In your library')) : (window.bannerInfo && bannerInfo(a.id).tag) || (a.featured ? t('Featured') : t('Most played'));
+    const kick = S.running.has(a.id) ? t('Playing now') : S.updates[a.id] ? t('Update ready') : g ? (g.last_played ? tf('Played {when}', { when: ago(g.last_played) }) : t('In your library')) : bannerWords(a) || (a.featured ? t('Featured') : t('Most played'));
     const play = gamePlaytime(a);
     const meta = [a.game ? '' : originName(a.origin), g ? (play?.played_secs ? tf('{time} played', { time: fmtTime(play.played_secs) }) : '') : a.downloads ? tf('{n} downloads', { n: fmtN(a.downloads) }) : ''].filter(Boolean).join(' · ');
     const acts = home
@@ -686,6 +925,8 @@
   const flowSc = a => a <= 1 ? 1 - 0.17 * a : Math.max(0.6, 0.83 - 0.06 * (a - 1));
   const flowHw = a => FLOW_W / 2 * flowSc(a) * Math.cos(Math.min(a, 1) * FLOW_YAW * Math.PI / 180);
   const FLOW_X = [0];
+  // How much Cover Flow is drawn down to fit a short screen (set with the stage's size in fit()).
+  const flowK = () => Number(stage() && stage().style.getPropertyValue('--fk')) || 1;
   for (let n = 1; n <= 9; n++) FLOW_X[n] = FLOW_X[n - 1] + flowHw(n - 1) + FLOW_GAP + flowHw(n);
   function flowGeom(d) {
     const a = Math.abs(d), sg = d < 0 ? -1 : 1;
@@ -751,10 +992,24 @@
     im.decoding = 'async';
     im.src = src;
     PRE.set(src, im);
-    if (PRE.size > 60) PRE.delete(PRE.keys().next().value);
+    // Full-size backdrops are big: a phone keeps fewer of them ready.
+    if (PRE.size > (android() ? 16 : 60)) PRE.delete(PRE.keys().next().value);
   }
+  // Whether this window must leave controllers to the core; null until it answers. On Windows,
+  // while SDL reads them, asking for gamepads starts WebView2's own controller reading, and the two
+  // together switch off a controller reconnecting through the Xbox Wireless Adapter (#496).
+  let padsWindowOff = null;
+  // Outside the launcher (a page opened on its own) there's no core to ask: the window reads them.
+  const padsAnswer = Promise.resolve().then(() => invoke('pads_window_off')).catch(() => false).then((off) => { padsWindowOff = off; return off; });
   // The box you're on tilts with the right stick (or the mouse over it), like turning it in your hands.
-  const TILT = { raf: 0, x: 0, y: 0, mx: 0, my: 0, mouseAt: 0, el: null };
+  const TILT = { raf: 0, x: 0, y: 0, mx: 0, my: 0, mouseAt: 0, el: null, stick: [0, 0], asking: false, askedAt: 0 };
+  // The core's right stick, asked for every 50 ms at most; the tilt eases towards the last answer.
+  function askRightStick() {
+    if (TILT.asking || performance.now() - TILT.askedAt < 50) return;
+    TILT.asking = true;
+    TILT.askedAt = performance.now();
+    invoke('pad_right_stick').then((s) => { TILT.stick = s; }).catch(() => {}).finally(() => { TILT.asking = false; });
+  }
   function tiltStart() {
     if (TILT.raf || lighter()) return;
     TILT.raf = requestAnimationFrame(tiltTick);
@@ -769,7 +1024,11 @@
     if (!f || !TV.on) { TILT.x = TILT.y = 0; return; }
     let sx = 0, sy = 0;
     if (performance.now() - TILT.mouseAt < 1500) { sx = TILT.mx; sy = TILT.my; }
-    else if (navigator.getGamepads) {
+    else if (padsWindowOff) {
+      askRightStick();
+      [sx, sy] = TILT.stick;
+      if (Math.hypot(sx, sy) < 0.15) sx = sy = 0;
+    } else if (padsWindowOff === false && navigator.getGamepads) {
       for (const gp of navigator.getGamepads()) {
         if (!gp || gp.axes.length < 4) continue;
         const x = gp.axes[2] || 0, y = gp.axes[3] || 0;
@@ -847,7 +1106,9 @@
   function fly(el, id) {
     if (TV.flying) return;
     const old = stage(), r = faceOf(el);
-    if (calm() || !old || !r.width) return go('game', id);
+    // A phone or tablet opens the page with a fade and a rise (draw): flying the camera through a
+    // page three times its size is more than a phone's graphics chip draws smoothly, and it flickered.
+    if (calm() || android() || !old || !r.width) return go('game', id);
     const a = libAppOf(id), D = FLY.D;
     sfx('open');
     TV.flying = true;
@@ -1053,10 +1314,14 @@
         [t('Leaderboards'), t('See how you stack up against other players, overall and game by game. Only Ranked unlocks count.'), '<path d="M6 20V11M12 20V4M18 20v-7"/>'],
       ];
       const cards = feats.map(([h, d, ic]) => `<div class="tv-ach-card"><span class="ic" aria-hidden="true"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ic}</svg></span><b>${esc(h)}</b><p>${esc(d)}</p></div>`).join('');
-      const line = !signed ? t('Sign in, then apply to be a tester on the Achievements page in the desktop view.') : pending ? t('You\'re on the list. We approve testers in waves, and this page unlocks on its own once you\'re in.') : t('Apply to be a tester on the Achievements page in the desktop view.');
+      // Open beta (the website's `open`, on unless it says false): anyone signed in gets in, so there's nothing to sign up for.
+      const closed = st.open === false;
+      const line = !signed ? (closed ? t('Sign in, then sign up as a tester on the Achievements page in the desktop view.') : t('Sign in to start unlocking achievements.'))
+        : pending ? t('You\'re on the list. We approve testers in waves, and this page unlocks on its own once you\'re in.')
+        : closed ? t('Sign up as a tester on the Achievements page in the desktop view.') : t('Loading…');
       const acts = signed ? '' : btn('ach-in', 'signin', esc(t('Sign in')), { cls: 'main', g: 'a' });
       return `${backdrop(null)}${bar()}
-        ${region(`<div class="tv-ach">${pageHead(t('Achievements'), t('Earn achievements in your recomps, track them on your profile and climb the leaderboards.'))}<span class="tv-ach-pill">${esc(pending ? t('On the List') : t('Alpha'))}</span>
+        ${region(`<div class="tv-ach">${pageHead(t('Achievements'), t('Earn achievements in your recomps, track them on your profile and climb the leaderboards.'))}<span class="tv-ach-pill">${esc(pending ? t('On the List') : t('Beta'))}</span>
           <p class="tv-ach-ok" data-f data-key="ach-line">${esc(line)}</p>
           <div class="tv-ach-cards">${cards}</div>
           ${acts ? `<div class="tv-acts">${acts}</div>` : ''}</div>`)}
@@ -1065,7 +1330,7 @@
     const p = pg.profile || {}, u = (S.account && S.account.user) || {};
     const rk = (n) => (n ? `<small>#${esc(fmtN(n))}</small>` : '');
     const box = (v, k, sub) => `<div class="tv-ach-box"><b>${v}${sub || ''}</b><span>${esc(k)}</span></div>`;
-    const prof = `<section class="tv-ach-prof" data-f data-key="ach-prof"><div class="tv-ach-who"><b>${esc(u.username || t('Tester'))}</b><span class="tv-ach-pill in">${esc(t('Tester'))}</span></div>
+    const prof = `<section class="tv-ach-prof" data-f data-key="ach-prof"><div class="tv-ach-who"><b>${esc(u.username || t('Player'))}</b></div>
       <div class="tv-ach-boxes">${box(esc(fmtN(p.points || 0)), t('Points'), rk(p.rank))}${box(esc(fmtN(p.score || 0)), t('Score'), rk(p.score_rank))}${box(esc(fmtN(p.beaten_count || (p.beaten || []).length || 0)), t('Beaten'))}${box(esc(fmtN(p.mastered_count || 0)), t('Mastered'))}</div>
       <p class="tv-ach-i"><i aria-hidden="true">i</i><span><b>${esc(t('Score'))}</b> · ${esc(t('Points weighted by how rare each achievement is.'))}</span></p></section>`;
     // The catalog's copy of the cover first, else the one the website sends with the game.
@@ -1138,7 +1403,7 @@
     const q = (TV.dq || '').trim(), org = TV.dorigin || '', srt = TV.dsort || 'popular';
     const order = srt === 'new' ? byNew : srt === 'updated' ? byUpdated : srt === 'az' ? (x, y) => x.name.localeCompare(y.name) : srt === 'stars' ? (x, y) => (y.stars || 0) - (x.stars || 0) : byDlConsolesFirst;
     // `ended`: the ended projects those filters would show (what "Hide ended" takes out of the list).
-    const chain = (ended) => apps.filter((a) => (g === 'easy' ? turnkey(a) : g === 'mp' ? isMulti(a) : g === 'hh' ? window.greatHandheld(a) : !g || a.genre === g))
+    const chain = (ended) => apps.filter((a) => (g === 'easy' ? easyTag(a) : g === 'mp' ? isMulti(a) : g === 'hh' ? window.greatHandheld(a) : !g || a.genre === g))
       .filter((a) => !org || a.origin === org)
       .filter((a) => !TV.dtag || tagsOf(a).includes(TV.dtag))
       .filter((a) => showOk(a, TV.dshow) && (!TV.dgreat || playsGreat(a)) && (!TV.ddeck || !onHandheld() || greatOnDeck(a)) && runsFits(a, runsNow()))
@@ -1152,14 +1417,14 @@
     // "Hide ended" doesn't lose them: they wait in a closed box under the list, greyed out.
     const endedList = TV.dended ? oneEach(byOrder(chain(true)), srt === 'new') : [];
     const endedBox = endedList.length ? `<section class="tv-ended${TV.dendedOpen ? ' open' : ''}${TV.endedAnim ? ' fresh' : ''}"><button type="button" class="tv-chip tool tv-ended-head" data-f data-key="g:@ended" data-tvact="dended" aria-expanded="${!!TV.dendedOpen}">${esc(t('Ended Projects'))}<b class="tv-chip-n">${endedList.length}</b></button>${TV.dendedOpen ? `<div class="tv-ended-body">${grid(endedList, 'E')}</div>` : ''}</section>` : '';
-    // Discover's own order (no sort picked): turnkey recomps first.
+    // Discover's own order (no sort picked): Easy Setup recomps first.
     // On a handheld, the games handheld players say run well come first.
     const hhFirst = (l) => (S.handheld ? [...l].sort((x, y) => (window.greatHandheld(y) ? 1 : 0) - (window.greatHandheld(x) ? 1 : 0)) : l);
     const list = hhFirst(TV.dsort ? found : turnkeyFirst(found));
     const nf = (org ? 1 : 0) + (srt !== 'popular' ? 1 : 0) + (TV.dtag ? 1 : 0) + (TV.dshow ? 1 : 0) + (TV.dgreat ? 1 : 0) + (TV.dended ? 1 : 0) + (runsNow() ? 1 : 0) + (TV.ddeck && onHandheld() ? 1 : 0);
     const tagChip = TV.dtag ? `<button type="button" class="tv-chip tool act" data-f data-key="g:@tag" data-tvact="dtagclear">${esc(t('Tag'))}: ${esc(TV.dtag)} ${svg('stop', 18)}</button>` : '';
     const tools = tagChip + `<button type="button" class="tv-chip tool${q ? ' act' : ''}" data-f data-key="g:@search" data-tvact="dsearch">${svg('search', 20)}${esc(q ? `“${TV.dq.trim()}”` : t('Search'))}</button><button type="button" class="tv-chip tool${nf ? ' act' : ''}" data-f data-key="g:@filter" data-tvact="dfilter">${svg('filter', 20)}${esc(t('Sort & Filter'))}${nf ? `<b class="tv-chip-n">${nf}</b>` : ''}</button>`;
-    const chips = `<div class="tv-rowview chips"><div class="tv-row tv-chips" data-row="genres"><span class="tv-chip-pill" aria-hidden="true"></span>${tools}${[['', N_('All')]].concat(apps.some(turnkey) ? [['easy', N_('Easy Setup')]] : [], apps.some(isMulti) ? [['mp', N_('Multiplayer')]] : [], apps.some(window.greatHandheld) ? [['hh', N_('Great on Handhelds')]] : [], genres.map((x) => [x, GENRES[x]])).map(([x, n]) => `<button type="button" class="tv-chip${g === x ? ' on' : ''}" data-f data-key="g:${x}" data-genre="${x}">${x === 'easy' ? DISC_S.replace(/14/g, '20') : x === 'hh' ? '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="2.5" y="6.5" width="19" height="11" rx="3.5"/><path d="M7 10.5v3M5.5 12h3"/><circle cx="16.5" cy="11" r=".8" fill="currentColor"/><circle cx="18" cy="13" r=".8" fill="currentColor"/></svg>' : x === 'mp' ? '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="9" cy="8" r="3.2"/><circle cx="17" cy="9" r="2.6"/><path d="M3 19c.6-3.3 3-5 6-5s5.4 1.7 6 5M15.5 14.2c2.7-.3 4.8 1.2 5.5 4.3"/></svg>' : catIcon(x)}${esc(t(n))}</button>`).join('')}</div></div>`;
+    const chips = `<div class="tv-rowview chips"><div class="tv-row tv-chips" data-row="genres"><span class="tv-chip-pill" aria-hidden="true"></span>${tools}${[['', N_('All')]].concat(apps.some(easyTag) ? [['easy', N_('Easy Setup')]] : [], apps.some(isMulti) ? [['mp', N_('Multiplayer')]] : [], apps.some(window.greatHandheld) ? [['hh', N_('Great on Handhelds')]] : [], genres.map((x) => [x, GENRES[x]])).map(([x, n]) => `<button type="button" class="tv-chip${g === x ? ' on' : ''}" data-f data-key="g:${x}" data-genre="${x}">${x === 'easy' ? DISC_S.replace(/14/g, '20') : x === 'hh' ? '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="2.5" y="6.5" width="19" height="11" rx="3.5"/><path d="M7 10.5v3M5.5 12h3"/><circle cx="16.5" cy="11" r=".8" fill="currentColor"/><circle cx="18" cy="13" r=".8" fill="currentColor"/></svg>' : x === 'mp' ? '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="9" cy="8" r="3.2"/><circle cx="17" cy="9" r="2.6"/><path d="M3 19c.6-3.3 3-5 6-5s5.4 1.7 6 5M15.5 14.2c2.7-.3 4.8 1.2 5.5 4.3"/></svg>' : catIcon(x)}${esc(t(n))}</button>`).join('')}</div></div>`;
     return `${backdrop(null)}${bar()}
       ${region(`${pageHead(q ? tf('Results for “{q}”', { q: TV.dq.trim() }) : TV.dtag ? tf('All recomps with {tag}', { tag: TV.dtag }) : org ? originName(org) : g === 'easy' ? t('Easy Setup') : g === 'hh' ? t('Great on Handhelds') : g === 'mp' ? t('Multiplayer') : g ? t(GENRES[g]) : t('Catalog'), count === 1 ? tf('1 recomp for {os}. You bring your own copy of each game.', { n: 1, os: OS_NAME[S.os] }) : tf('{n} recomps for {os}. You bring your own copy of each game.', { n: count, os: OS_NAME[S.os] }))}${chips}
         <div class="tv-gridwrap${TV.swap ? ' swap' : ''}">${list.length ? grid(list, 'D') : `<p class="tv-empty">${esc(q || org || TV.dtag ? t('Nothing matches. Try another search or clear the filters.') : t('Nothing here yet.'))}</p>`}</div>${endedBox}`)}
@@ -1192,7 +1457,11 @@
     // badge points at a page with nothing to press. Same words and same selfUpdate() as the desktop.
     const lu = S.launcherUpd;
     const self = lu ? [`<button type="button" class="tv-item" data-f data-key="u:@launcher" data-tvact="selfupdate"><img class="mark" src="img/mark.svg" alt=""><span class="k">${esc(tf('RecompLauncher {version} is ready', { version: verName(lu.version) }))}<small>${esc(tf('You have {version}. It updates in a moment and opens again by itself.', { version: verName(S.version) }))}</small></span><span class="tv-pill on">${esc(t('Update now'))}</span></button>`] : [];
-    const items = self.concat(act.map((id) => item(id, '', 'd:' + id, progress(id)))).concat(ups.map((id) => item(id, esc(tf('Update ready: {from} → {to}', { from: S.library[id].tag || '?', to: S.updates[id] })), 'u:' + id, scanTag(id, S.updates[id], true)))).concat(rec.map((r) => item(r.id, r.phase === 'error' ? esc(cleanMsg(r.msg)) : r.phase === 'cancelled' ? esc(t('Cancelled')) : esc(t('Installed and ready to play')), 'r:' + r.id)));
+    // Builds, as on the desktop: the ones running with their bar, then the ones waiting their turn.
+    const builds = buildsNow();
+    const buildsWaiting = S.buildQ.filter((id) => !S.jobs[id] && !builds.includes(id));
+    const buildItems = builds.map((id) => item(id, '', 'b:' + id, buildBar(id))).concat(buildsWaiting.map((id) => item(id, esc(t('Waiting to build')), 'b:' + id)));
+    const items = self.concat(act.map((id) => item(id, '', 'd:' + id, progress(id))), buildItems).concat(ups.map((id) => item(id, esc(tf('Update ready: {from} → {to}', { from: S.library[id].tag || '?', to: S.updates[id] })), 'u:' + id, scanTag(id, S.updates[id], true)))).concat(rec.map((r) => item(r.id, r.phase === 'error' ? esc(cleanMsg(r.msg)) : r.phase === 'cancelled' ? esc(t('Cancelled')) : esc(t('Installed and ready to play')), 'r:' + r.id)));
     return `${backdrop(null)}${bar()}
       ${region(`${pageHead(t('Downloads'), t('Each download is checked against GitHub\'s checksum before it\'s installed.'))}
         <div class="tv-list">${items.length ? items.join('') : `<p class="tv-empty">${esc(t('Nothing downloading.'))}</p>`}</div>
@@ -1226,20 +1495,28 @@
     } catch (e) { fail(e); }
   }
 
+  // Hide the Site's Name, with the desktop's three choices (HIDE_NAME in app.js): A or right goes to the next.
+  function hideNameItem() {
+    const now = HIDE_NAME.find(([k]) => k === S.settings.hide_name) || HIDE_NAME[0];
+    const choices = HIDE_NAME.map(([k, n]) => `<span class="${k === now[0] ? 'on' : ''}">${esc(t(n))}</span>`).join('');
+    return `<button type="button" class="tv-item" data-f data-key="s:hidename" data-tvact="hidename" data-seg="1" data-val="${esc(t(now[1]))}"><span class="k">${esc(t('Hide the Site\'s Name'))}<small>${esc(t(HIDE_NAME_NOTE))}</small></span><span class="tv-seg">${choices}</span></button>`;
+  }
   // Settings in groups, with the focused one shown large on the right (what it does, and its value).
   function pageSettings() {
+    // Android: no desktop view to leave for, and none of the PC-only settings.
+    const droid = S.os === 'android';
     const sw = (k, label, sub, on = !!S.settings[k]) => `<button type="button" class="tv-item" data-f data-key="s:${k}" data-toggle="${k}" data-sw="${on ? 1 : 0}"><span class="k">${esc(label)}<small>${esc(sub)}</small></span><span class="switch" aria-checked="${on}"></span></button>`;
     const size = { small: 'Smaller', medium: 'Medium', large: 'Larger' }[S.settings.tv_size] || 'Auto';
     const head = (n) => `<h3 class="tv-lh">${esc(n)}</h3>`;
     return `${backdrop(null)}${bar()}
-      ${region(`${pageHead(t('Settings'), t('Folders, updates and the rest are in the desktop view.'))}
+      ${region(`${pageHead(t('Settings'), droid ? '' : t('Folders, updates and the rest are in the desktop view.'))}
         <div class="tv-setwrap"><div class="tv-list tv-setlist">
           ${head(t('Account'))}
           ${S.account && S.account.signedIn
             ? `<button type="button" class="tv-item" data-f data-key="s:account" data-tvact="account" data-val="${esc(S.account.user.username)}"><span class="k">${esc(tf('Signed in as {name}', { name: S.account.user.username }))}<small>${esc(t('Cloud saves keep each game\'s saves on your account'))}</small></span><span class="tv-pill on">${esc(t('Account'))}</span></button>`
             : `<button type="button" class="tv-item" data-f data-key="s:account" data-tvact="account"><span class="k">${esc(t('Sign in'))}<small>${esc(t('Back your saves up to a RecompStore account, and play on with them on any PC'))}</small></span><span class="tv-pill on">${esc(t('Sign in'))}</span></button>`}
           ${head(t('Display'))}
-          ${(() => {
+          ${droid ? '' : (() => {
             const m = window.monitorPicked(S.monitors, S.settings.tv_monitor);
             const now = m ? window.monitorName(m) : t('Main Display');
             return `<button type="button" class="tv-item" data-f data-key="s:monitor" data-tvact="monitor" data-val="${esc(now)}"><span class="k">${esc(t('Monitor'))}<small>${esc(now)}</small></span><span class="tv-pill on">${esc(t('Change'))}</span></button>`;
@@ -1254,29 +1531,37 @@
           ${clockRow()}
           ${S.noSound ? '' : sw('sounds', t('Sounds'), t('The start-up sound and a soft click as you move around'), S.settings.sounds !== false)}
           ${sw('pad_stick', t('Move with the left stick'), t('Turn it off if your stick drifts. The d-pad still works.'), S.settings.pad_stick !== false)}
-          ${head(t('Starting up'))}
+          ${droid ? '' : sw('pad_desktop', t('Controller as a Mouse'), t('On: the desktop view ignores your controller\'s buttons, so a mouse mapping doesn\'t press things twice. Big Picture mode always uses the controller.'), S.settings.pad_desktop === false)}
+          ${droid ? '' : `${head(t('Starting up'))}
           ${sw('start_in_tv', t('Start in Big Picture mode'), t('Open full screen, ready for a controller'))}
           ${S.canStartAtLogin ? sw('start_at_login', t('Start with your PC'), startAtLoginNote()) : ''}
           ${head(t('When you close the window'))}
-          ${sw('close_to_tray', t('Close to tray'), t('Keep RecompLauncher running when you close the window. Turn off to exit on close. Quit always exits.'))}
+          ${sw('close_to_tray', t('Close to tray'), t('Keep RecompLauncher running when you close the window. Turn off to exit on close. Quit always exits.'))}`}
           ${head(t('Games and updates'))}
           ${sw('notify', t('Notifications'), t('When a new recomp comes out for a game you own'))}
           ${sw('auto_update_all', t('Update All Games Automatically'), t('Every installed game takes a new release as soon as the launcher finds one'))}
           ${sw('backup_before_update', t('Back up saves before updates'), t('The newest five copies of each game\'s saves'))}
-          ${sw('auto_install', t('Auto-Install'), t('Open a game\'s setup or installer as soon as it finishes downloading'), S.settings.auto_install !== false)}
+          ${sw('auto_install', t('Auto-Install'), t('Open a game\'s Easy Setup as soon as it finishes downloading'), S.settings.auto_install !== false)}
           ${sw('hide_ai', t('Hide AI-assisted recomps'), t('They won\'t show in the Catalog'))}
-          ${sw('discord', t('Discord status'), t('Show the game you\'re playing on your Discord profile'), S.settings.discord !== false)}
+          ${droid ? '' : sw('discord', t('Discord status'), t('Show the game you\'re playing on your Discord profile'), S.settings.discord !== false)}
+          ${(() => { const on = window.reviewAskOn ? window.reviewAskOn() : true; return `<button type="button" class="tv-item" data-f data-key="s:reviewask" data-tvact="reviewask"><span class="k">${esc(t('Ask After Playing'))}<small>${esc(t('After you play a game for a while, the launcher asks how it ran. Never again for a game you\'ve reviewed.'))}</small></span><span class="switch" aria-checked="${on}"></span></button>`; })()}
           ${S.steam ? sw('steam_sync', t('Keep Steam in Sync'), t('Installed games go in your Steam library, in a RecompLauncher collection, and leave it when you uninstall them')) : ''}
           ${S.steam && S.settings.steam_sync ? `<button type="button" class="tv-item" data-f data-key="s:steamsync" data-tvact="steamsync"><span class="k">${esc(t('Sync Now'))}<small>${esc(t('Steam takes changes while it\'s closed. This restarts it to put them in now.'))}</small></span><span class="tv-pill on">${esc(t('Sync Now'))}</span></button>` : ''}
           ${S.steam ? `<button type="button" class="tv-item" data-f data-key="s:steamremove" data-tvact="steamremove"><span class="k">${esc(t('Remove from Steam'))}<small>${esc(S.settings.steam_sync ? t('Takes out the games RecompLauncher put in Steam. Keep Steam in Sync turns off too.') : t('Takes out the games RecompLauncher put in Steam. Games you added yourself stay.'))}</small></span><span class="tv-pill">${esc(t('Remove All'))}</span></button>` : ''}
           <button type="button" class="tv-item" data-f data-key="s:storage" data-tvact="storage"><span class="k">${esc(t('Storage'))}<small>${esc(t('How much room each game takes, and uninstalling'))}</small></span>${svg('chevR', 30)}</button>
           <button type="button" class="tv-item" data-f data-key="s:saves" data-tvact="saves"><span class="k">${esc(t('Saves'))}<small>${esc(t('Every game\'s save copies, to restore an older one'))}</small></span>${svg('chevR', 30)}</button>
+          ${head(t('Networking'))}
+          ${hideNameItem()}
           ${head(t('Controller'))}
           ${(() => { const g = (S.settings.ui || {}).tv_glyphs; const v = g === 'ps' ? 'PlayStation' : g === 'xbox' ? 'Xbox' : g === 'nintendo' ? 'Nintendo' : g === 'steam' ? 'Steam' : 'Automatic'; return `<button type="button" class="tv-item" data-f data-key="s:glyphs" data-tvact="glyphs" data-seg="1" data-val="${esc(t(v))}"><span class="k">${esc(t('Button Icons'))}<small>${esc(t('Which controller\'s buttons are shown. Automatic follows the one you use.'))}</small></span><span class="tv-seg">${[N_('Automatic'), 'Xbox', 'PlayStation', 'Nintendo', 'Steam'].map((n) => `<span class="${n === v ? 'on' : ''}">${esc(t(n))}</span>`).join('')}</span></button>`; })()}
           <button type="button" class="tv-item" data-f data-key="s:buttons"><span class="k">${esc(t('Buttons'))}<small>${esc(t('What each button does'))}</small></span></button>
-          ${head(t('Big Picture mode'))}
-          <button type="button" class="tv-item" data-f data-key="s:leave" data-tvact="leave"><span class="k">${esc(t('Leave Big Picture mode'))}<small>${esc(t('Back to the desktop view, for mouse and keyboard'))}</small></span><span class="tv-pill on">${esc(t('Leave'))}</span></button>
+          ${droid && !touchHere() ? '' : `${head(t('Big Picture mode'))}
+          ${droid ? `<button type="button" class="tv-item" data-f data-key="s:bpstyle" data-tvact="bpstyle" data-val="${esc(t('Full'))}"><span class="k">${esc(t('Big Picture style'))}<small>${esc(t('Phone is made for this screen. Full is the big-screen one tablets and PCs have.'))}</small></span><span class="tv-pill on">${esc(t('Full'))}</span></button>` : ''}
+          <button type="button" class="tv-item" data-f data-key="s:leave" data-tvact="leave"><span class="k">${esc(t('Leave Big Picture mode'))}<small>${esc(droid ? t('The phone layout, for playing with your fingers') : t('Back to the desktop view, for mouse and keyboard'))}</small></span><span class="tv-pill on">${esc(t('Leave'))}</span></button>`}
+          ${head(t('Sponsored'))}
+          <button type="button" class="tv-item" data-f data-key="s:sponsored" data-tvact="sponsored"><span class="k">${esc(t('Show sponsored content'))}<small>${esc(t('The sponsored spot on Home, and a card on some game pages with the price of the original game at a partner store. Using them supports the launcher.'))}</small></span><span class="switch" aria-checked="${!(S.settings.ui || {}).hide_buy}"></span></button>
           ${head(t('About'))}
+          <button type="button" class="tv-item tv-star" data-f data-key="s:star" data-tvact="star"><span class="tv-star-ic">${svg('github', 24)}</span><span class="k">${esc(t('Star on GitHub'))}<small>${esc(t('A star on GitHub helps more players find RecompLauncher.'))}</small></span>${svg('chevR', 30)}</button>
           <button type="button" class="tv-item" data-f data-key="s:support" data-tvact="support">${HEART}<span class="k">${esc(t('Support RecompLauncher'))}<small>${esc(t('Help keep it running and growing, on Ko-fi'))}</small></span>${svg('chevR', 30)}</button>
           <button type="button" class="tv-item" data-f data-key="s:about" data-tvact="about"><span class="k">${esc(t('About RecompLauncher'))}<small>${esc(t('Who makes it, and where to find the Discord'))}</small></span>${svg('chevR', 30)}</button>
         </div><aside class="tv-setpanel" id="tv-setpanel" aria-live="polite"></aside></div>`, 'top')}
@@ -1363,6 +1648,19 @@
     const side = r.current ? cur : r.incoming ? next : `<span class="tv-pill">${esc(t('Restore'))}</span>`;
     return `<button type="button" class="tv-item${r.current ? ' tv-svh-current' : ''}" data-f data-key="gc:${esc(r.name || r.v)}"${act}><span class="k">${esc(whenText(r.when))}<span class="tv-svh-marks">${marks}</span><small>${esc(historyDetails(r))}</small></span>${side}</button>`;
   }
+  // A save folder. A opens it, or, when the player may change it (Easy Setup skipped), asks
+  // whether to open it or pick another, as the desktop's Open and Change.
+  function savesSpotItem(id, p, i, sv) {
+    const from = esc(t(spotFrom(p, sv)));
+    const said = spotSet(p) ? `<span class="tv-svp-set${p.from === 'catalog' ? ' ours' : ''}">${SET_ICON}${from}</span>` : from;
+    const act = sv.override ? 'gs-spot' : 'gs-open';
+    return `<button type="button" class="tv-item" data-f data-key="gs:spot:${i}" data-tvact="${act}" data-id="${esc(id)}"${p.exists ? ' data-exists="1"' : ''}>${svg('folder')}<span class="k tv-path">${esc(p.path)}<small>${said}${p.exists ? '' : ' · ' + esc(t('Not there yet'))}</small></span></button>`;
+  }
+  // The folder its developer or RecompLauncher names, while the player's own is used: A goes back to it.
+  function savesNamedItem(id, o) {
+    const text = NAMED_UNUSED[o.by] || NAMED_UNUSED.developer;
+    return `<button type="button" class="tv-item tv-svp-unused" data-f data-key="gs:named" data-tvact="gs-named" data-id="${esc(id)}">${svg('folder')}<span class="k tv-path">${esc(o.path)}<small>${esc(t(text))}</small></span><span class="tv-pill">${esc(t(USE_NAMED))}</span></button>`;
+  }
   function pageGameSaves(id) {
     const a = libAppOf(id), g = S.library[id] || {};
     const s0 = TV.saves[id];
@@ -1392,7 +1690,8 @@
         ${shareTitle ? `<h3 class="tv-lh">${esc(t('Settings'))}</h3>` : ''}
         ${shareTitle ? `<button type="button" class="tv-item" data-f data-key="gs:share" data-tvact="gs-share" data-id="${esc(id)}" role="switch" aria-checked="${saveShareOn(shareTitle)}"><span class="k">${esc(t(SHARE_SAVES))}<small>${esc(t(SHARE_SAVES_HELP))}</small></span><span class="switch" aria-hidden="true" aria-checked="${saveShareOn(shareTitle)}"></span></button>` : ''}
         ${unknown ? '' : `<h3 class="tv-lh">${esc(t('Where it saves'))}</h3>`}
-        ${(sv.spots || []).map((p, i) => `<button type="button" class="tv-item" data-f data-key="gs:spot:${i}" data-tvact="gs-open" data-id="${esc(id)}">${svg('folder')}<span class="k tv-path">${esc(p.path)}<small>${spotSet(p) ? `<span class="tv-svp-set${p.from === 'catalog' ? ' ours' : ''}">${SET_ICON}${esc(t(FROM[p.from] || ''))}</span>` : esc(t(FROM[p.from] || ''))}${p.exists ? '' : ' · ' + esc(t('Not there yet'))}</small></span></button>`).join('')}
+        ${(sv.spots || []).map((p, i) => savesSpotItem(id, p, i, sv)).join('')}
+        ${overrideOn(sv) ? savesNamedItem(id, sv.override) : ''}
       </div>`;
     }
     return `${backdrop(a, 'game')}${gameBar()}
@@ -1497,7 +1796,9 @@
     const info = S.info[id] && S.info[id] !== 'loading' ? S.info[id] : null;
     const modsOk = !!(S.mods[id] && S.mods[id] !== 'loading');
     const dv = devOf(a);
-    const chips = [originName(a.origin), GENRES[a.genre] ? t(GENRES[a.genre]) : ''].filter(Boolean).map(esc);
+    // Console (with its colour dot) and genre: one quiet line, as on the desktop page and the website.
+    const conName = originName(a.origin);
+    const chips = [conName ? `<span class="k k1" style="--c:${CONSOLE_COLORS[a.origin] || CONSOLE_COLORS.other}">${esc(conName)}</span>` : '', GENRES[a.genre] ? `<span class="k">${esc(t(GENRES[a.genre]))}</span>` : ''].join('');
     // Who made it, under "Based on" as on the desktop page: their picture, their name, Verified.
     const who = (dv && dv.name) || a.author;
     const face = devPic(a);
@@ -1514,8 +1815,10 @@
     const play = gamePlaytime(a);
     const rows = [
       ...checks.map((r) => [r.k, okMark(r.v)]),
-      [esc(t('Version')), esc(g ? `${g.tag || t('Not known')} · ${g.pinned ? t('picked by you') : S.updates[parentId(id)] ? tf('{v} is out', { v: S.updates[parentId(id)] }) : (S.held || {})[parentId(id)] ? t('updates paused') : t('up to date')}` : a.version ? 'v' + String(a.version).replace(/^v/i, '') : '—')],
+      [esc(t('Version')), esc(g ? `${g.tag || t('Not known')} · ${g.pinned ? t('picked by you') : S.updates[parentId(id)] ? tf('{v} is out', { v: S.updates[parentId(id)] }) : (S.held || {})[parentId(id)] ? t('updates paused') : t('up to date')}` : storeVersion(a) ? window.verText(storeVersion(a)) : '—')],
       ...(installedScan ? [[esc(t('Safety')), installedScan]] : []),
+      // An installed game shows the recomp's own numbers too, like one that isn't installed yet.
+      ...(g && !g.local ? [[t('Latest release'), date(a.released)], [t('Size'), a.size]].filter(([, v]) => v).map(([k, v]) => [esc(k), esc(v)]) : []),
       ...(g || play?.last_played ? playtimeRows(a, play).map(([label, value]) => [esc(label), esc(value)]) : [[esc(t('Downloads')), esc(a.downloads ? fmtN(a.downloads) : '—')]]),
       ...(modsOk && g ? [[esc(t('Mods')), esc(tf('{n} installed', { n: (S.mods[id].installed || []).length }))]] : []),
     ];
@@ -1525,7 +1828,7 @@
     const sbNote = sb && sb.note ? `<small>${esc(sb.note)}</small>` : '';
     const sbLine = sb ? `<p class="tv-sbadge sb-${sb.tone}" role="status" aria-label="${esc(t('Cloud saves'))}">${window.saveBadgeIcon(sb.mark, 26)}<b>${esc(sb.label)}</b>${sbNote}</p>` : '';
     const acts = [
-      mainButton(a, 'g-main'),
+      mainButton(a, 'g-main', true),
       needsSetup(a) ? btn('g-sreq', 'setupreq', esc(t('Setup Required')), { cls: 'warn-o', id, icon: 'wrench' }) : '',
       !g && !a.custom && !a.soon ? btn('g-have', 'haveit', esc(t('Locate Installed')), { id, icon: 'openfolder' }) : '',
       window.followLink(a) ? btn('g-xfollow', 'xfollow', esc(window.followLabel(window.followLink(a))), { id, icon: 'page' }) : '',
@@ -1539,31 +1842,32 @@
     ].filter(Boolean).join('');
     const ab = a.about && (a.about.summary || aboutFacts(a.about).length) ? a.about : null;
     const score = ab && ab.rating !== null && ab.rating !== undefined && ab.rating !== '' && Number.isFinite(Number(ab.rating)) ? Math.round(Number(ab.rating)) : null;
-    const about = ab ? `<section class="tv-block"><h3>${esc(t('About the game'))}${score !== null ? ` <small class="tv-score"><b>${score}</b>${esc(t('Critic and player score'))}</small>` : ''}</h3><div class="tv-panel tv-igdb" data-f data-key="g-about">${ab.summary ? `<p class="tv-about" dir="auto">${esc(String(ab.summary).split(/\n\s*\n/)[0])}</p>` : ''}${aboutFacts(ab).length ? `<dl>${aboutFacts(ab).map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>` : ''}<p class="tv-src">${esc(t('Game info from IGDB'))}</p></div></section>`
+    const about = ab ? `<section class="tv-block"><h3>${esc(t('About the game'))}${score !== null ? ` <small class="tv-score"><b>${score}</b>${esc(t('Critic and player score'))}</small>` : ''}</h3><div class="tv-panel tv-igdb" data-f data-key="g-about">${ab.summary ? `<p class="tv-about" dir="auto">${esc(String(ab.summary).split(/\n\s*\n/)[0])}</p>` : ''}${aboutFacts(ab).length ? `<dl>${aboutFacts(ab).map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>` : ''}${aboutSource(ab) ? `<p class="tv-src">${esc(aboutSource(ab).label)}</p>` : ''}</div></section>`
       : info ? `<section class="tv-block"><h3>${esc(tf('About {title}', { title: info.title }))}</h3><p class="tv-about">${esc(info.text.split('\n\n')[0])}</p><p class="tv-src">${esc(t('From Wikipedia'))}</p></section>`
       : a.blurb && g ? `<section class="tv-block"><h3>${esc(t('About it'))}</h3><p class="tv-about">${esc(a.blurb)}</p></section>` : '';
     // Not installed yet: what the recomp is and who makes it come first; what it needs comes after.
     const devText = a.blurb || notesLine(a.description);
-    const facts = [[t('Version'), window.verText(a.version)], [t('Latest release'), date(a.released)], [t('Downloads'), a.downloads ? fmtN(a.downloads) : ''], [t('Played on RecompLauncher'), playersText(a)], [starsLabel(a.repo), starsText(a)], [t('Size'), a.size]].filter(([, v]) => v);
+    const facts = [[t('Version'), window.verText(storeVersion(a))], [t('Latest release'), date(a.released)], [t('Downloads'), a.downloads ? fmtN(a.downloads) : ''], [t('Played on RecompLauncher'), playersText(a)], [starsLabel(a.repo), starsText(a)], [t('Size'), a.size]].filter(([, v]) => v);
     const checkBlock = !g && checks.length ? `<section class="tv-block"><h3>${esc(t('Before you install'))}${bad ? ` <small>${esc(tn(bad, '1 thing to do', '{n} things to do'))}</small>` : ''}</h3><div class="tv-panel tv-checks" data-f data-key="g-checks"><dl>${checks.map((r) => `<div><dt>${esc(r.k)}<small>${esc(r.d || '')}</small></dt><dd>${okMark(r.v)}</dd></div>`).join('')}</dl></div></section>` : '';
     const aside = g
-      ? `<aside class="tv-panel" aria-label="${esc(t('Details'))}"><h2>${esc(bad ? t('Before you play') : t('Ready to play'))}</h2><dl>${rows.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join('')}</dl>${tvRuns(a)}</aside>`
+      ? `<aside class="tv-panel" aria-label="${esc(t('Details'))}"><h2>${esc(bad ? t('Before you play') : t('Ready to play'))}</h2>${a.blurb && (ab || info) ? `<p class="tv-devtext tv-blurb">${esc(a.blurb)}</p>` : ''}<dl>${rows.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join('')}</dl>${tvRuns(a)}</aside>`
       : `<aside class="tv-panel" aria-label="${esc(t('Details'))}"><h2>${esc(t('About this recomp'))}</h2>${devText ? `<p class="tv-devtext">${esc(devText)}</p>` : ''}${tvRuns(a)}<dl>${facts.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl></aside>`;
     const shotRow = shots && shots.length ? `<section class="tv-block"><h3>${esc(t('Screenshots'))} <small>${esc(tf('{n} taken', { n: shots.length }))}</small></h3><div class="tv-shots">${shots.slice(0, 4).map((f, i) => `<button type="button" data-f data-key="shot:${i}" data-tvact="shots" data-id="${esc(id)}"><img src="${esc(fileSrc(f))}" alt="${esc(t('Screenshot'))}"></button>`).join('')}</div></section>` : '';
     return `${backdrop(a, 'game')}${gameBar()}
       ${region(`<div class="tv-game">
         <div class="tv-g-main">
-          <div class="tv-g-chips">${chips.map((c) => `<span>${c}</span>`).join('')}${deckChip}${stChip}</div>
+          <div class="tv-g-chips">${chips}${deckChip}${stChip}</div>
           ${titleOf(a)}
           ${(() => { const to = replacedBy(a.id); return to ? `<p class="tv-partof"><span>${esc(tf('This listing was replaced by {name}', { name: to.name }))}</span><button type="button" class="tv-tag" data-f data-key="g-moveto" data-tvact="moveto" data-id="${esc(a.id)}" data-to="${esc(to.id)}">${esc(t('Move to It'))}</button></p>` : ''; })()}
           ${a.parent ? `<p class="tv-partof"><button type="button" class="tv-tag" data-f data-key="g-parent" data-go-game="${esc(a.parent)}">${esc(tf('Part of {name}', { name: a.parentName || (byId(a.parent) || {}).name || '' }))}${gamesOf(a.parent, byId(a.parent)).length ? ` · ${esc(tn(gamesOf(a.parent, byId(a.parent)).length, '1 game', '{n} games'))}` : ''}</button>${a.menuPick ? `<span>${esc(t('Pick the game in its menu when it starts.'))}</span>` : ''}</p>` : ''}
-          ${a.game && !a.parent ? `<p class="tv-based">${DISC_S.replace(/14/g, '24')}<span>${htmlIn(t('Based on {game}'), { game: `<b>${esc(a.game)}</b>` })}</span>${needsSetup(a) && !setupDone(id) ? `<span class="tv-easy sreq">${svg('wrench', 20)}${esc(t('Setup Required'))}</span>` : S.easy.has(id) ? `<span class="tv-easy">${esc(t('Easy Setup'))}</span>` : ''}</p>` : ''}
+          ${a.game && !a.parent ? `<p class="tv-based">${DISC_S.replace(/14/g, '24')}<span>${htmlIn(t('Based on {game}'), { game: `<b>${esc(a.game)}</b>` })}</span>${needsSetup(a) && !setupDone(id) ? `<span class="tv-easy sreq">${svg('wrench', 20)}${esc(t('Setup Required'))}</span>` : S.library[id] && setUpByYou(id) ? `<span class="tv-easy">${esc(t('Set Up by You'))}</span>` : easyTag(a) ? `<span class="tv-easy">${esc(t('Easy Setup'))}</span>` : ''}</p>` : ''}
           ${byLine}
           ${play?.last_played ? `<p class="tv-meta">${esc(tf('{time} played · last played {when}', { time: playedFor(play), when: ago(play.last_played) }))}</p>` : ''}
           ${sbLine}
           <div class="tv-acts">${acts}</div>
+          ${a.soon && !a.custom ? `<p class="tv-soon-note" dir="auto">${esc(soonNoteText(a))}</p>` : ''}
           ${stNote}
-          ${tagsOf(a).length ? `<div class="tv-acts tv-tags" aria-label="${esc(t('Tags'))}">${tagsOf(a).map((tg) => `<button type="button" class="tv-tag" data-f data-key="tag:${esc(tg)}" data-tvact="tag" data-tag="${esc(tg)}">${esc(tg)}</button>`).join('')}</div>` : ''}
+          ${tagsOf(a).length ? `<div class="tv-acts tv-tags" aria-label="${esc(t('Tags'))}">${tagsOf(a).map((tg) => `<button type="button" class="tv-tag" data-f data-key="tag:${esc(tg)}" data-tvact="tag" data-tag="${esc(tg)}">${window.FeatIcons ? window.FeatIcons.svg(window.FeatIcons.feat(tg), 19) : ''}<span>${esc(tg)}</span></button>`).join('')}</div>` : ''}
           ${ownAbout(a.id) ? `<section class="tv-block"><h3>${esc(t('Your Description'))}</h3><div class="tv-panel" data-f data-key="g-own"><p class="tv-about" dir="auto">${esc(ownAbout(a.id))}</p></div></section>` : ''}${about}${checkBlock}${shotRow}${achGameTV(id)}
         </div>
         ${aside}
@@ -1796,14 +2100,27 @@
     focus($('[data-sheet="0"]', el), true);
     sfx('open');
   }
-  // How it runs, in one line and a bar: what players said about it.
+  // Settings > About > Star on GitHub: the desktop's window as a sheet, with the same two steps.
+  // On a Deck in Game Mode a browser is awkward, so it says the PC works just as well.
+  function starSheet() {
+    const head = `<h3>${esc(t('Star RecompLauncher on GitHub'))}</h3><p class="tv-sh-p">${esc(t('RecompLauncher is free and made in the open. A star takes a second and helps more players find it, and shows the developers that their recomps matter.'))}</p>
+      <ol class="star-steps"><li><span>1</span>${esc(t('Star on GitHub opens the project\'s page in your browser.'))}</li><li><span>2</span>${esc(t('Sign in to GitHub, then press Star at the top right.'))}</li></ol>
+      <div class="star-fake" aria-hidden="true"><span class="sf-repo">${GH_SVG(18)}<b>elripalda</b> / RecompLauncher</span><span class="sf-btn">${STAR_SVG(16)}Star</span></div>
+      <p class="tv-sh-p tv-star-later">${esc(t('Or star it later from your PC.'))}</p>`;
+    sheet('', [
+      { label: t('Star on GitHub'), icon: 'star', run: () => starOpen().then((ok) => { if (ok) toast(t('Thanks! Press Star at the top right.')); }) },
+      { label: t('Maybe Later'), icon: 'close', run: () => {} },
+    ], 'tv-ask tv-star-sheet', head);
+  }
+
+  // Reviews, in one line and a bar: what players said about how it runs.
   function tvRuns(a) {
     // The release out now once 3 or more of its players said, with every report under it.
     const sc = scoreOf((S.runCounts || {})[a.id], (S.latestCounts || {})[a.id]), r = sc.r;
-    if (!sc.all.n) return `<div class="tv-runs none"><span class="k">${esc(t('How it runs'))}</span><b>${esc(t('No reports yet'))}</b></div>`;
+    if (!sc.all.n) return `<div class="tv-runs none"><span class="k">${esc(t('Reviews'))}</span><b>${esc(t('No reviews yet'))}</b></div>`;
     const under = sc.cur ? `${tf('This version ({v})', { v: sc.v })} · ${tf('All versions: {pct}%', { pct: sc.all.pct('runs') })}`
-      : sc.v && sc.l ? `${tn(sc.all.n, '1 report', '{n} reports')} · ${sc.l.n ? `${sc.v}: ${tn(sc.l.n, '1 report so far', '{n} reports so far')}` : tf('{v}: no reports yet', { v: sc.v })}` : tn(r.n, '1 report', '{n} reports');
-    return `<div class="tv-runs"><span class="k">${esc(t('How it runs'))}</span><div class="tv-runs-l"><b>${esc(tf('{pct}% plays great', { pct: r.pct('runs') }))}</b><small>${esc(under)}</small></div>${runBar(r)}</div>`;
+      : sc.v && sc.l ? `${tn(sc.all.n, '1 review', '{n} reviews')} · ${sc.l.n ? `${sc.v}: ${tn(sc.l.n, '1 review so far', '{n} reviews so far')}` : tf('{v}: no reviews yet', { v: sc.v })}` : tn(r.n, '1 review', '{n} reviews');
+    return `<div class="tv-runs"><span class="k">${esc(t('Reviews'))}</span><div class="tv-runs-l"><b>${esc(tf('{pct}% plays great', { pct: r.pct('runs') }))}</b><small>${esc(under)}</small></div>${runBar(r)}</div>`;
   }
   // X on any game: everything you can do with it, in a sheet from the side.
   function gameSheet(id) {
@@ -1818,11 +2135,13 @@
     const items = [
       ...(m && !m.play ? [m] : []),
       ...setupItem,
+      // Start With at the top, as in the desktop's "…" menu (a game with Setup Options never has it):
+      // only with two or more programs to pick.
+      ...(startWithList(id).length ? [{ label: t('Start With'), sub: t('Pick which of its programs starts this time'), icon: 'play', run: () => { closeSheet(); setTimeout(() => window.startWith(id), 250); } }] : []),
       ...(TV.view !== 'game' || !onPage ? [{ label: t('Game page'), sub: a.game ? tf('Based on {game}', { game: a.game }) : '', icon: 'page', run: () => go('game', id) }] : []),
       { label: pinned ? t('Unpin from Home') : t('Pin to Home'), sub: pinned ? t('It comes off your Home row') : t('Keep it on Home, in the order you like'), icon: 'pin', run: () => togglePin(id) },
       ...(pinned && TV.view === 'home' && homePinned() && $(`.tv-dk[data-dock="${CSS.escape(id)}"]`, stage()) ? [{ label: t('Move'), sub: t('Change where it sits on Home'), icon: 'move', run: () => startSort(id) }] : []),
       ...(TV.view === 'game' && onPage && verGroup(a) ? [{ label: tn(verGroup(a).list.length, '1 version', '{n} versions'), sub: t('Pick which one this page is for'), icon: 'layers', run: () => pickVersion(id) }] : []),
-      ...(g && !S.running.has(id) ? [{ label: t('Start With'), sub: t('Pick which of its programs starts this time'), icon: 'play', run: () => { closeSheet(); setTimeout(() => window.startWith(id), 250); } }] : []),
       ...(byId(id) && !byId(id).custom ? [window.isHidden(id) ? { label: t('Show in Catalog'), sub: t('It shows in the Catalog and on Home again'), icon: 'search', run: async () => { closeSheet(); await window.unhideGame(id); draw(true); } } : { label: t('Hide from Catalog'), sub: t('It won\'t show in the Catalog or on Home'), icon: 'stop', run: async () => { closeSheet(); await window.hideGame(id); draw(true); } }] : []),
       ...(g ? [
         { gap: true, label: t('Saves'), sub: t('Back them up, or restore an older one'), icon: 'save', run: () => go('gsaves', id) },
@@ -1833,14 +2152,15 @@
         // No Add to desktop on a Mac: the shortcut the launcher makes is Linux's .desktop file, which a Mac ignores.
         ...(S.steam || S.os !== 'macos' ? [{ gap: true, ...(S.steam ? { label: t('Add to Steam'), sub: t('With its art'), icon: 'steam', run: () => addToSteam(id, false) } : { label: t('Add to desktop'), sub: t('A shortcut that starts it'), icon: 'desk', run: async () => { try { await invoke('desktop_shortcut', { id }); toast(tf('{name} is on your desktop.', { name: g.name })); } catch (e) { fail(e); } } }) }] : []),
         ...(S.steam && S.os !== 'macos' ? [{ label: t('Add to desktop'), sub: t('A shortcut that starts it'), icon: 'desk', run: async () => { try { await invoke('desktop_shortcut', { id }); toast(tf('{name} is on your desktop.', { name: g.name })); } catch (e) { fail(e); } } }] : []),
-        ...(S.account && S.account.signedIn ? [{ label: g.cloud ? t('Turn off cloud saves') : t('Turn on cloud saves'), sub: g.cloud ? t('Its saves stay on this PC from now on') : t('Its saves go to your account after you play'), icon: 'cloud', run: async () => { try { S.library[id] = await invoke('saves_cloud', { id, on: !g.cloud }); toast(g.cloud ? t('Cloud saves are off for it. What\'s in the cloud stays there.') : t('Cloud saves are on for it.')); } catch (e) { fail(e); } } }] : []),
+        ...(S.account && S.account.signedIn ? [{ label: cloudOn(g) ? t('Turn off cloud saves') : t('Turn on cloud saves'), sub: cloudOn(g) ? t('Its saves stay on this PC from now on') : t('Its saves go to your account after you play'), icon: 'cloud', run: async () => { try { S.library[id] = await invoke('saves_cloud', { id, on: !cloudOn(g) }); toast(cloudOn(g) ? t('Cloud saves are off for it. What\'s in the cloud stays there.') : t('Cloud saves are on for it.')); } catch (e) { fail(e); } } }] : []),
         ...(window.tvBetaItem && window.tvBetaItem(id) ? [window.tvBetaItem(id)] : []),
         // The same switch as the game's Manage tab on the desktop, and the same skip list under Settings.
         ...(!g.local && window.autoUpdates ? [(() => { const on = window.autoUpdates(id); return { label: on ? t('Turn off automatic updates') : t('Update automatically'), sub: on ? t('Updates wait for you in Downloads') : t('Installs new releases as soon as the launcher finds them. Your saves are backed up first.'), icon: 'refresh', run: async () => { await window.toggleAutoUpdate(id); draw(true); } }; })()] : []),
         ...(!g.local && window.holdItem ? [(() => { const on = window.holdItem(id)[0]?.check; return { label: on ? t('Resume Updates') : t('Pause Updates'), sub: on ? ((S.held || {})[id] ? tf('{v} is out', { v: S.held[id] }) : t('It updates like the rest again')) : t('It stays on the version it has'), icon: 'pause', run: async () => { await window.toggleHold(id); draw(true); } }; })()] : []),
         { label: t('Older releases'), sub: t('Go back to an older one, or forward again'), icon: 'history', run: () => versionsSheet(id) },
         { label: t('Open its folder'), sub: g.path, icon: 'folder', run: () => invoke('open_folder', { id }).catch(fail) },
-        ...(!S.running.has(id) && !S.jobs[id] ? [{ gap: true, label: t('Uninstall'), sub: t('Take it off this PC'), icon: 'bin', cls: 'danger', run: () => tvUninstall(id) }] : []),
+        ...(!S.running.has(id) && window.hasOwnPlaytime(id) ? [{ label: t('Reset Play Time'), sub: t('Its play time on this PC starts again from zero'), icon: 'history', run: () => { closeSheet(); setTimeout(() => window.resetPlaytime(id), 250); } }] : []),
+        ...(!S.running.has(id) && !S.jobs[id] && !S.uninstalling.has(id) ? [{ gap: true, label: t('Uninstall'), sub: t('Take it off this PC'), icon: 'bin', cls: 'danger', run: () => tvUninstall(id) }] : []),
       ] : []),
     ];
     const st = S.running.has(id) ? t('Playing now') : g ? timeLine(g) : a.game ? tf('Based on {game}', { game: a.game }) : '';
@@ -1892,13 +2212,18 @@
   // Uninstall, from a controller: the same choices as on the desktop.
   function tvUninstall(id) {
     const g = S.library[id];
-    if (!g) return;
+    // Already on its way out: a second press would only fail once the first one is done.
+    if (!g || S.uninstalling.has(id)) return;
     if (S.running.has(id)) return toast(t('Close the game first.'), true);
     // keep: a copy of its saves first, as the desktop's tick does (on unless the player picks the
     // item that deletes them too).
     const run = (del, keep = true) => async () => {
+      if (S.uninstalling.has(id)) return;
+      S.uninstalling.add(id);
+      draw(true);
       let r = {};
-      try { r = (await invoke('uninstall', { id, deleteFiles: del, keepSaves: keep })) || {}; } catch (e) { await refreshState(); draw(true); return fail(e); }
+      try { r = (await invoke('uninstall', { id, deleteFiles: del, keepSaves: keep })) || {}; } catch (e) { S.uninstalling.delete(id); await refreshState(); draw(true); return fail(e); }
+      S.uninstalling.delete(id);
       if (window.usageUninstall) window.usageUninstall(id);
       if (window.keepOut) await window.keepOut(id);
       delete S.updates[id];
@@ -1907,7 +2232,6 @@
       render(true);
       if (r.left) toast(tf('{name} is uninstalled, but a few of its files are still in use and stayed in {path}. Close whatever is using them (or restart), then delete that folder.', { name: g.name, path: r.path }), true);
       else if (del && r.kept && r.saves_stuck) toast(tf('{name} is uninstalled, but its folder stayed: a copy of its saves couldn\'t be made first. It\'s in {path}.', { name: g.name, path: r.path }), true);
-      else if (r.uninstaller) toast(tf('{name} is uninstalled. Its own uninstaller is open to remove the game from where it installed it.', { name: g.name }));
       else toast(tf('{name} is uninstalled.', { name: g.name }));
       if (r.saves_kept) toast(t('A copy of its saves is kept. Install it again and put them back from its Saves tab.'));
       draw(true);
@@ -1918,7 +2242,7 @@
       ...(own
         ? [{ label: t('Uninstall and delete its folder'), sub: tf('{path}. A copy of its saves is kept first.', { path: g.path }), icon: 'bin', cls: 'danger', run: run(true) },
           { label: t('Delete its folder and its saves'), sub: tf('{path}, with the saves and settings inside it', { path: g.path }), icon: 'bin', cls: 'danger', run: run(true, false) },
-          { label: t('Uninstall, keep its folder'), sub: t('It comes out of your Library and its files stay'), icon: 'folder', run: run(false) }]
+          { label: t('Uninstall, keep its folder'), sub: staysInLibrary(id) ? t('Its files stay, and it stays in your Library under Not Installed') : t('It comes out of your Library and its files stay'), icon: 'folder', run: run(false) }]
         : [{ label: t('Uninstall'), sub: tf('Its folder stays where it is: {path}', { path: g.path }), icon: 'bin', cls: 'danger', run: run(false) }]),
     ]);
   }
@@ -2197,6 +2521,7 @@
   function tsDraw() {
     const st = stage();
     if (!st || !TS.id) return;
+    if (TS.stage !== 'run') { clearInterval(TS.tick); TS.tick = 0; }
     const id = TS.id, a = byId(id) || { name: (S.library[id] || {}).name || id }, su = S.setup[id] || {};
     let el = $('.tv-setup:not(.out)', st);
     const prevKey = (focused() || {}).dataset?.key;
@@ -2210,11 +2535,12 @@
       body = stepsShell(id, su, TS.named, a, true);
       // NVIDIA DLSS, when this game wants it: fetched with its progress in the row, as on the desktop.
       setTimeout(() => runtimeFetch(id, TS.named, () => { if (TS.id === id && TS.stage === 'steps') tsDraw(); }), 0);
+      setTimeout(() => stepsCopySync(id, TS.named, () => { if (TS.id === id && TS.stage === 'steps') tsDraw(); }), 0);
     } else if (TS.stage === 'run') {
-      const order = (TS.kept ? [] : ['read', 'verify']).concat(TS.extras ? ['extras'] : [], ['setup']);
+      const { order, sub } = tsLines();
       const names = { read: N_('Reading your copy'), verify: N_('Checking your copy'), extras: N_('Getting the extras'), setup: N_('Setting it up') };
       const s = TS.steps, cur = order.indexOf(TS.step);
-      const sub = { read: (s.read && s.read.text) || baseName(TS.path), verify: verifyLine(s.verify, t('Reading all of it')), extras: (s.extras && s.extras.text) || t('What the game needs from your copy'), setup: t('Settings, controller and your copy') };
+      if (!TS.tick) TS.tick = setInterval(tsTick, TS_TICK);
       const fill = (k, i) => (i < cur ? 100 : i === cur ? Math.round(((s[k] && s[k].pct) || 0) * 100) : 0);
       const weight = { read: 5, verify: TS.extras ? 70 : 80, extras: 15, setup: 10 };
       let tot = 0, have = 0;
@@ -2226,7 +2552,7 @@
       }
       el.dataset.step = TS.step + order.length;
       body = `${med(cur <= 0 ? 'is-in' : 'is-busy')}<div class="tt"><div class="pct">${esc(tf('{pct}%', { pct: Math.floor((have / tot) * 100) }))}</div><p>${esc(tf('Setting up {name}', { name: a.name }))}</p></div>
-        <div class="track" style="grid-template-columns:repeat(${order.length},minmax(0,1fr))">${order.map((k, i) => `<div class="tk${i > cur ? ' w' : ''}"><i><u style="width:${fill(k, i)}%"></u></i><b>${esc(t(names[k]))}</b><span>${esc(sub[k])}</span></div>`).join('')}</div>
+        <div class="track" style="grid-template-columns:repeat(${order.length},minmax(0,1fr))">${order.map((k, i) => `<div class="tk${i > cur ? ' w' : i === cur ? ' now' : ''}"><i><u style="width:${fill(k, i)}%"></u></i><b>${esc(t(names[k]))}</b><span>${esc(sub[k])}</span></div>`).join('')}</div>
         <div class="two" style="margin-top:20px"><button type="button" class="tv-btn" data-f data-key="ts:0" data-sheet="0"><span>${esc(t('Run in Background'))}</span></button><button type="button" class="tv-btn" data-f data-key="ts:1" data-sheet="1"><span>${esc(t('Cancel Setup'))}</span></button></div>`;
       items = [
         { run: () => {
@@ -2259,7 +2585,18 @@
         <div class="two"><button type="button" class="tv-btn main" data-f data-key="ts:0" data-sheet="0">${glyph('a', 'tv-keyg')}<span>${esc(t('Try another copy'))}</span></button><button type="button" class="tv-btn" data-f data-key="ts:1" data-sheet="1"><span>${esc(t('Use It Anyway'))}</span></button></div>`;
     } else {
       items = [{ run: () => { TS.stage = 'steps'; TS.named = Object.assign({}, TS.named, { copy: '', busy: false }); setTimeout(tsDraw, 0); } }];
-      body = `${med('ghost')}<div class="tt"><h2>${esc(t('That copy didn\'t work'))}</h2><p>${esc(t(TS.err))}</p></div><div class="two" style="grid-template-columns:1fr;width:520px"><button type="button" class="tv-btn main" data-f data-key="ts:0" data-sheet="0">${glyph('a', 'tv-keyg')}<span>${esc(t('Try another copy'))}</span></button></div>`;
+      // Copy and Open Full Log: items like the rest, so A presses them.
+      const runs = {
+        copy: () => setupFailAct('copy', id, TS.err),
+        open: () => setupFailAct('open', id, TS.err),
+      };
+      const button = (act, label) => {
+        items.push({ run: runs[act] });
+        const at = items.length - 1;
+        return `<button type="button" class="tv-btn" data-f data-key="ts:fail-${act}" data-sheet="${at}"><span>${esc(label)}</span></button>`;
+      };
+      const failHtml = setupFailHtml(TS.err, { p: 'err', row: 'tv-logb', tail: 'tv-tail', button });
+      body = `${med('ghost')}<div class="tt"><h2>${esc(setupFailTitle(TS.err))}</h2>${failHtml}</div><div class="two" style="grid-template-columns:1fr;width:520px"><button type="button" class="tv-btn main" data-f data-key="ts:0" data-sheet="0">${glyph('a', 'tv-keyg')}<span>${esc(t('Try another copy'))}</span></button></div>`;
     }
     el.dataset.stage = TS.stage;
     el.innerHTML = `${cov ? `<div class="glow" style="background-image:url('${cssUrl(cov)}')"></div>` : ''}${body}`;
@@ -2316,13 +2653,35 @@
         setupClosed(id);
         TS.id = null;
         TS.upd = false;
+        clearInterval(TS.tick); TS.tick = 0;
       }
     };
     // The same control again after a redraw; on a new step, its main button (Next or Set Up).
     const same = TS.stage === 'steps' && prevKey ? $$('[data-sheet]', el).find((x) => x.dataset.key === prevKey) : null;
     const main = TS.stage === 'steps' ? $('.ss-foot .btn.main[data-sheet]', el) : null;
-    const f = same || main || $('[data-sheet]', el);
+    // A failed setup: Try Another Copy, not the log's Copy above it.
+    const retry = TS.stage === 'error' ? $('[data-key="ts:0"]', el) : null;
+    const f = same || main || retry || $('[data-sheet]', el);
     if (f) focus(f, true);
+  }
+  // The running setup's steps and the line under each, the running one with its time left.
+  function tsLines() {
+    const order = (TS.kept ? [] : ['read', 'verify']).concat(TS.extras ? ['extras'] : [], ['setup']);
+    const s = TS.steps;
+    const sub = { read: (s.read && s.read.text) || baseName(TS.path), verify: verifyLine(s.verify, t('Reading all of it')), extras: (s.extras && t(s.extras.text)) || t('What the game needs from your copy'), setup: t('Settings, controller and your copy') };
+    const left = stepLeft(s[TS.step]);
+    if (left) sub[TS.step] += ` · ${left}`;
+    return { order, sub };
+  }
+  // As on the desktop (suTick): a quiet step sends no events, so its line is looked at again every
+  // TS_TICK while setup runs on this screen, and the check stops with the run or the sheet.
+  const TS_TICK = 10000;
+  function tsTick() {
+    const el = TV.on && TS.id && TS.stage === 'run' && $('.tv-setup:not(.out)', stage() || document);
+    if (!el) { clearInterval(TS.tick); TS.tick = 0; return; }
+    const { order, sub } = tsLines();
+    const line = $$('.tk span', el)[order.indexOf(TS.step)];
+    if (line) line.textContent = sub[TS.step];
   }
   // A button of the steps, pressed with A: the same actions as the desktop window's (ssAct).
   async function tsStep(id, act, input) {
@@ -2368,7 +2727,14 @@
     clearTimeout(TS.timer);
     while (TS.q.length) {
       const ev = TS.q[0];
-      if (ev.step === 'error') { TS.q = []; TS.stage = 'error'; TS.err = ev.text; sfx('back'); return tsDraw(); }
+      if (ev.step === 'error') {
+        TS.q = [];
+        sfx('back');
+        // Its step said one of the files is wrong: back to that row, to choose another.
+        if (TS.named && stepsMarkWrong(TS.id, TS.named, ev.text)) { TS.stage = 'steps'; TS.err = ''; return tsDraw(); }
+        TS.stage = 'error'; TS.err = ev.text;
+        return tsDraw();
+      }
       if (TS_ORDER.indexOf(ev.step) > TS_ORDER.indexOf(TS.step)) {
         const wait = 750 - (Date.now() - TS.at);
         if (wait > 0) { TS.timer = setTimeout(tsPump, wait); return; }
@@ -2376,7 +2742,8 @@
       }
       TS.q.shift();
       TS.extras = ev.extras;
-      TS.steps[ev.step] = Object.assign({}, TS.steps[ev.step], ev);
+      // Its time left, as on the desktop (stepEvent and stepLeft, app.js).
+      TS.steps[ev.step] = stepEvent(TS.steps[ev.step], ev);
       if (ev.step === 'done') {
         TS.result = ev;
         const sid = TS.id;
@@ -2433,17 +2800,34 @@
     const anim = keep ? '' : TV.enter || 'in';
     if (!keep) TV.panelKey = null;
     TV.enter = null;
-    const fresh = document.createElement('div');
+    let fresh = document.createElement('div');
     fresh.className = `tv-stage${anim ? ' tvx-' + anim : ''}`;
-    fresh.innerHTML = html;
     const old = stage();
+    // A phone or tablet patches the page that's up in place when something changes (a download, the
+    // list, a count): its pictures stay decoded and on screen. Building the whole page again made
+    // every cover blink while the new copies decoded.
+    const patch = keep && old && android() && !old.classList.contains('leaving');
+    if (!patch) fresh.innerHTML = html;
     // A screenshot or a sheet that's open stays open across a redraw.
     const keepers = keep && old ? $$(':scope > .tv-viewer, :scope > .tv-sheet', old) : [];
     // A new page comes in over the old one, which fades out under it (its bar and hints go at
     // once, so the new ones are simply there).
     for (const x of $$('.tv-stage.leaving', root)) x.remove();
     ambient();
-    if (old && !keep && (anim === 'thru' || anim === 'thruback')) {
+    if (patch) {
+      // A sheet or a screenshot open on it is set aside while the page is patched, then put back.
+      for (const k of keepers) k.remove();
+      morph(old, html);
+      fresh = old;
+    } else if (old && !keep && android() && !calm()) {
+      // A phone or tablet: the new page comes in over the old one, which fades under it.
+      old.classList.add('leaving');
+      old.style.pointerEvents = 'none';
+      for (const e of $$('[id]', old)) e.removeAttribute('id');
+      for (const e of $$('[data-key]', old)) e.removeAttribute('data-key');
+      old.after(fresh);
+      old.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 180, easing: 'ease-out', fill: 'forwards' }).onfinish = () => old.remove();
+    } else if (old && !keep && (anim === 'thru' || anim === 'thruback')) {
       // Flying into or out of a game: the page you were on stays while the camera moves, over the
       // next one on the way back and under it on the way in.
       old.classList.add('leaving');
@@ -2474,6 +2858,8 @@
     if (!want) { want = $('.tv-tab.on', root) || $('.tv-back', root) || $('[data-f]', root); TV.parked = true; }
     TV.focusKey = null;
     if (want) focus(want, true);
+    // A banner from the website's list counts its view once it's on screen.
+    if (v === 'home') sponsWatch();
   }
   // The launcher's own backdrop, under every page: Aurora (slow light), Grid (a floor running to the
   // horizon) or Drift (specks of light), still on handhelds and with Lighter Launcher.
@@ -2561,6 +2947,9 @@
   function setPanel(el) {
     const p = $('#tv-setpanel', root);
     if (!p || !el) return;
+    // Anything outside the list (the section's tab, as the page opens by a tap or a click) has
+    // nothing to describe: the first setting shows, rather than an empty panel.
+    if (!el.closest('.tv-setwrap .tv-list')) el = $('.tv-setwrap .tv-list [data-f]', root) || el;
     const su = S.setup[TV.arg] || {}, k = el.dataset.gset;
     let html, preview = false;
     if (k === '__look' || k === '__amount') {
@@ -2639,7 +3028,7 @@
     if (!r) { r = document.createElement('div'); r.className = 'tv-rail'; r.setAttribute('aria-hidden', 'true'); r.innerHTML = '<i></i>'; reg.append(r); }
     r.hidden = false;
     const track = r.clientHeight || H - 40, th = Math.max(48, Math.round(track * (H / total))), max = Math.max(1, total - H);
-    r.firstChild.style.height = th + 'px';
+    if (r.firstChild.style.height !== th + 'px') r.firstChild.style.height = th + 'px';
     r.firstChild.style.transform = `translateY(${Math.round((track - th) * Math.min(1, Math.max(0, y) / max))}px)`;
   }
   // The same for a list that scrolls by itself (the folder browser, a sheet's list).
@@ -2657,13 +3046,17 @@
   }
   document.addEventListener('scroll', (e) => { const b = e.target; if (b && b.classList && (b.classList.contains('tb-list') || b.classList.contains('tb-side') || b.classList.contains('tv-sheet-in'))) railFor(b); }, true);
   window.tvRails = () => { rail(TV.scrollY || 0); for (const b of $$('.tb-list, .tb-side, .tv-sheet-in', root)) railFor(b); };
+  // A finger is dragging the page (touch, below): its size was measured when the drag began, and
+  // the page has no easing until it lets go, so each move is drawn as it comes.
+  let heldMax = null;
   function setScroll(y, instant) {
     const sc = $('#tv-scroll', root);
     if (!sc) return;
     const reg = sc.parentElement;
-    const max = Math.max(0, sc.scrollHeight - reg.clientHeight + 40);
+    const max = heldMax != null ? heldMax : Math.max(0, sc.scrollHeight - reg.clientHeight + 40);
     y = Math.max(0, Math.min(max, y));
     TV.scrollY = y;
+    if (heldMax != null) instant = false;
     if (instant) sc.style.transition = 'none';
     sc.style.transform = `translateY(${-y}px)`;
     rail(y);
@@ -2678,7 +3071,7 @@
       sp.style.transform = `translateY(${Math.round(Math.min(room, Math.max(0, y - wt + 24)))}px)`;
       if (instant) requestAnimationFrame(() => { sp.style.transition = ''; });
     }
-    if (instant) requestAnimationFrame(() => { sc.style.transition = ''; });
+    if (instant) requestAnimationFrame(() => { if (heldMax == null) sc.style.transition = ''; });
     const hero = $('#tv-hero', root);
     if (hero) hero.style.opacity = y > 60 ? '0' : '1';
     const down = $('.tv-down', root);
@@ -2729,7 +3122,10 @@
     if (TV.view === 'home') {
       // Home: the hero, then each row moving up into its place.
       const sec = el.closest('.tv-sec');
-      y = !sec ? 0 : sec.offsetTop - 24;
+      // Info boxes with nothing to press can't take the focus: they show with the row under them.
+      let top = sec;
+      while (top && top.previousElementSibling && top.previousElementSibling.matches('.tv-hbox.still')) top = top.previousElementSibling;
+      y = !top ? 0 : top.offsetTop - 24;
     } else {
       const pad = 70;
       if (top - y < pad) y = top - pad;
@@ -2756,8 +3152,12 @@
   }
 
   function moveTabPill(slide) {
-    const p = $('.tv-tab-pill', stage()), on = $('.tv-tab.on', stage());
+    // Out of Big Picture (or between pages) there's no stage: nothing to measure.
+    const st = stage();
+    if (!st) return;
+    const p = $('.tv-tab-pill', st), on = $('.tv-tab.on', st);
     if (!p) return;
+    watchNav();
     if (!on) { p.style.opacity = '0'; TV.tabPill = null; return; }
     const to = { x: on.offsetLeft, w: on.offsetWidth };
     const from = TV.tabPill;
@@ -2767,6 +3167,26 @@
     p.style.width = to.w + 'px';
     TV.tabPill = to;
   }
+  // The pill is measured from the tabs, which change size when the font arrives or the bar tightens:
+  // measured again then, so it never sits beside the open section.
+  let navSeen = null;
+  const navRO = window.ResizeObserver ? new ResizeObserver(() => moveTabPill(false)) : null;
+  // Leaving Big Picture takes the bar away: it's watched no more (its last resize, to nothing,
+  // came after the stage was gone and threw an error each time).
+  function unwatchNav() {
+    if (navRO) navRO.disconnect();
+    navSeen = null;
+  }
+  function watchNav() {
+    const st = stage();
+    if (!st) return;
+    const nav = $('.tv-nav', st);
+    if (!navRO || !nav || nav === navSeen) return;
+    navRO.disconnect();
+    navRO.observe(nav);
+    navSeen = nav;
+  }
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => moveTabPill(false)).catch(() => {});
 
   // Up, down, left and right: the nearest thing in that direction, rows first.
   function move(dir) {
@@ -2828,13 +3248,35 @@
       if (page && score < inScore && page.contains(e)) { inScore = score; inBest = e; }
     }
     if (inBest) best = inBest;
+    // Home: up and down stop at an info box on the way. Its buttons sit at its right end, so the
+    // nearest thing straight down from a cover could be the row past it.
+    if ((dir === 'up' || dir === 'down') && TV.view === 'home' && !TV.sheet) best = boxOnTheWay(cur, best, dir) || best;
     if (!best) return;
     const into = best.closest('.tv-row');
+    // From an info box's buttons (at its right end) or a banner (as wide as the page) into a row it
+    // hasn't been in: the row's start, not whichever cover happens to sit below.
+    if (into && cur.closest('.tv-hbox, .tv-hban') && !TV.row[into.dataset.row]) best = $('[data-f]', into) || best;
     if (into && into !== fromRow && TV.row[into.dataset.row]) {
       const back = $$('[data-f]', into).find((x) => x.dataset.key === TV.row[into.dataset.row]);
       if (back) best = back;
     }
     focus(best);
+  }
+
+  // The first button of an info box between where the focus is and where it's going on Home (its
+  // rows, boxes and banners are the page's sections, top to bottom), or null when there's none.
+  function boxOnTheWay(cur, best, dir) {
+    const sc = cur.closest('#tv-scroll');
+    if (!sc) return null;
+    const secs = [...sc.children];
+    const past = dir === 'down' ? secs.length : -1;
+    const at = (e) => { const s = e && e.closest('#tv-scroll > *'); return s ? secs.indexOf(s) : past; };
+    const step = dir === 'down' ? 1 : -1, to = at(best);
+    for (let i = at(cur) + step; i !== to && i >= 0 && i < secs.length; i += step) {
+      const btn = secs[i].matches('.tv-hbox') && $('[data-f]', secs[i]);
+      if (btn) return btn;
+    }
+    return null;
   }
 
   function go(view, arg, opts = {}) {
@@ -2857,8 +3299,9 @@
     if (!b) {
       if (TV.view !== 'home') { TV.view = 'home'; TV.enter = 'back'; draw(); return; }
       // Back on Home: offer the way out, like Steam (B or Esc, then A).
-      return sheet(t('Leave Big Picture mode'), [
-        { label: t('Leave Big Picture mode'), sub: t('Back to the desktop view, for mouse and keyboard'), icon: 'chevL', run: () => leave() },
+      const out = !android() || touchHere();
+      return sheet(out ? t('Leave Big Picture mode') : t('Quit RecompLauncher'), [
+        ...(out ? [{ label: t('Leave Big Picture mode'), sub: android() ? t('The phone layout, for playing with your fingers') : t('Back to the desktop view, for mouse and keyboard'), icon: 'chevL', run: () => leave() }] : []),
         { label: t('Quit RecompLauncher'), icon: 'close', run: () => invoke('quit_launcher').catch(fail) },
         { label: t('Cancel'), icon: 'check', run: () => {} },
       ]);
@@ -2877,12 +3320,24 @@
   }
   function switchTo(view, enter) {
     if (TV.sheet) closeSheet();
+    // Home asks for the website's list again (at most once a minute), as the desktop's does.
+    if (view === 'home') homeMaybe();
     TV.back = [];
     TV.view = view; TV.arg = null;
     TV.enter = enter || 'in';
     TV.scrollY = 0;
     sfx('tab');
     draw();
+  }
+
+  // The same pick as the desktop's Where it saves: the player's folder from now on, or in place
+  // of the named one for a game set up without Easy Setup.
+  async function pickSavesFolder(id) {
+    const p = await pickFile({ title: t('The folder where the game keeps its saves'), directory: true }).catch(fail);
+    if (!p) return;
+    try { S.library[id] = await invoke(placeCommand(TV.saves[id]), { id, path: typeof p === 'string' ? p : p.path }); } catch (e) { return fail(e); }
+    toast(t('Saved. Backups and cloud saves use that folder now.'));
+    return loadGameSaves(id);
   }
 
   async function activate(el) {
@@ -2925,7 +3380,13 @@
       case 'page': return go('game', id);
       case 'back': return back();
       case 'leave': return leave();
+      // Android: over to the Big Picture made for phones (phone.js), kept as the player's pick.
+      case 'bpstyle': await saveUi({ bp_style: 'phone' }, true); await leave(); return window.phoneBp && window.phoneBp.enter(padHere());
       case 'monitor': sfx('open'); return tvMonitorSheet();
+      // Asking for a review after a long session, as Settings > Reviews has it on the desktop.
+      case 'reviewask': sfx('select'); await window.setReviewAsk(!window.reviewAskOn()); return draw(true);
+      // Show sponsored content, the same setting as the desktop's (stored the other way round).
+      case 'sponsored': sfx('select'); await saveUi({ hide_buy: !sponsOff() }); return draw(true);
       case 'lang': sfx('open'); return pickLang();
       case 'account':
         sfx('open');
@@ -2940,12 +3401,17 @@
       case 'shots': await loadAllShots(); return go('shots', id);
       case 'mods': return go('mods', id);
       case 'gsettings': return go('gsettings', id);
-      case 'notify': sfx('select'); return toggleNotify(id).then(() => draw(true));
+      case 'unsave': sfx('select'); await removeFromLibrary(id); TV.focusKey = 'g-main'; return draw(true);
       case 'notex': sfx('back'); return closeNote(el.dataset.n).then(() => draw(true));
       case 'noteurl': { const u = httpsOnly(el.dataset.url); return u ? invoke('open_url', { url: u }).catch(fail) : null; }
+      // Home's info boxes and banners, from the website's list.
+      case 'hbgo': return tvHomeBoxGo(id);
+      case 'hbclose': return tvHomeBoxClose(id);
+      case 'romadd': sfx('select'); await addRomFolder(); return draw(true);
+      case 'spgo': { const n = Number(id); if (!n) return; sfx('select'); return invoke('open_url', { url: `${SITE}/api/spons.php?go=${n}` }).catch(fail); }
       case 'haveit': sfx('select'); return window.haveIt(id);
       case 'pick-copy': case 'setup': case 'setup-reopen': sfx('select'); return tvSetup(id);
-      case 'setupreq': return (isInstallerApp(byId(id)) || installerDue(id)) ? installerModal(id) : tvSetupReq(id);
+      case 'setupreq': return tvSetupReq(id);
       case 'addlib': sfx('select'); await addToLibrary(id); TV.focusKey = 'g-main'; return draw(true);
       case 'dsearch': return tvSearch();
       case 'recomp-req': return tvRequest();
@@ -2977,9 +3443,10 @@
           { label: t('Clear it'), sub: a.help, icon: 'bin', run },
         ]);
       }
-      case 'more': sfx('open'); return gameSheet(id);
+      case 'more': sfx('open'); return loadStartWith(id).then(() => gameSheet(id));
       case 'about': sfx('open'); return go('about');
       case 'support': sfx('select'); return invoke('open_url', { url: 'https://ko-fi.com/recomp' }).catch(fail);
+      case 'star': return starSheet();
       case 'storage': sfx('open'); TV.sizes = null; return go('storage');
       case 'steamsync': sfx('select'); return window.steamSync && window.steamSync(false);
       // Redrawn after: Keep Steam in Sync may have turned off.
@@ -2992,7 +3459,7 @@
         if (!g) return;
         sfx('open');
         return sheet(g.name, [
-          ...(!S.running.has(id) && !S.jobs[id] ? [{ label: t('Uninstall'), sub: t('Take it off this PC'), icon: 'bin', cls: 'danger', run: () => tvUninstall(id) }] : []),
+          ...(!S.running.has(id) && !S.jobs[id] && !S.uninstalling.has(id) ? [{ label: t('Uninstall'), sub: t('Take it off this PC'), icon: 'bin', cls: 'danger', run: () => tvUninstall(id) }] : []),
           { label: t('Open its folder'), sub: g.path, icon: 'folder', run: () => invoke('open_folder', { id }).catch(fail) },
           { label: t('Game page'), icon: 'page', run: () => go('game', id) },
         ]);
@@ -3009,7 +3476,7 @@
       case 'gs-cloud': {
         sfx('select');
         const g = S.library[id] || {};
-        try { S.library[id] = await invoke('saves_cloud', { id, on: !g.cloud }); } catch (e) { fail(e); }
+        try { S.library[id] = await invoke('saves_cloud', { id, on: !cloudOn(g) }); } catch (e) { fail(e); }
         return loadGameSaves(id);
       }
       case 'gs-share': {
@@ -3026,12 +3493,17 @@
         return loadGameSaves(id);
       }
       case 'gs-open': return invoke('saves_open', { id }).catch(fail);
-      case 'gs-place': {
-        // The same pick as the desktop's Where it saves: the player's folder from now on.
-        const p = await pickFile({ title: t('The folder where the game keeps its saves'), directory: true }).catch(fail);
-        if (!p) return;
-        try { S.library[id] = await invoke('saves_set_place', { id, path: typeof p === 'string' ? p : p.path }); } catch (e) { return fail(e); }
-        toast(t('Saved. Backups and cloud saves use that folder now.'));
+      case 'gs-place': return pickSavesFolder(id);
+      case 'gs-spot': {
+        sfx('open');
+        const open = { label: t('Open'), sub: t('Where the game keeps its saves'), icon: 'folder', run: () => invoke('saves_open', { id }).catch(fail) };
+        const change = { label: t('Change'), sub: t('The folder where the game keeps its saves'), icon: 'folder', run: () => pickSavesFolder(id) };
+        return sheet(t('Where it saves'), el.dataset.exists ? [open, change] : [change]);
+      }
+      case 'gs-named': {
+        sfx('select');
+        try { S.library[id] = await invoke('saves_set_override', { id, path: null }); } catch (e) { return fail(e); }
+        toast(t('Saved. Backups and cloud saves use that folder again.'));
         return loadGameSaves(id);
       }
       case 'gs-restore': {
@@ -3064,6 +3536,7 @@
     else if (act === 'bgmode') await saveUi({ tv_bg: roll(['', 'grid', 'drift', 'art'], ui.tv_bg || '') });
     else if (act === 'clock') await saveUi({ clock: roll(['', '12', '24'], ui.clock || '') });
     else if (act === 'glyphs') await saveUi({ tv_glyphs: roll(['', 'xbox', 'ps', 'nintendo', 'steam'], ui.tv_glyphs || '') });
+    else if (act === 'hidename') await saveSettings({ hide_name: roll(HIDE_NAME.map(([k]) => k), S.settings.hide_name || '') }, true);
     else if (act === 'theme') {
       const now = ui.theme === 'light' ? 2 : ui.oled ? 1 : 0, next = (now + dir + 3) % 3;
       await saveUi({ theme: next === 2 ? 'light' : '', oled: next === 1 });
@@ -3080,18 +3553,54 @@
     if (!box) return;
     box.scrollBy({ top: dir * 200, behavior: 'smooth' });
   }
+  // Up or down in a dialog whose text goes on past its edge that way (What's New) scrolls the text
+  // while nothing to pick shows up on screen that way, instead of jumping the highlight past it.
+  function dialogReads(dlg, dir) {
+    const box = $('.md', dlg) || $('.modal', dlg);
+    if (!box) return false;
+    const more = dir > 0 ? box.scrollTop + box.clientHeight < box.scrollHeight - 2 : box.scrollTop > 2;
+    if (!more) return false;
+    const lit = $('.pad-focus', dlg) || document.activeElement;
+    if (!lit || !dlg.contains(lit)) return true;
+    const from = lit.getBoundingClientRect(), view = box.getBoundingClientRect();
+    const shown = (el) => {
+      const r = el.getBoundingClientRect();
+      const ahead = dir > 0 ? r.top >= from.bottom - 4 : r.bottom <= from.top + 4;
+      return ahead && r.height > 2 && r.top >= view.top && r.bottom <= view.bottom;
+    };
+    return !$$('button, a[href], input, select, textarea, [data-x]', box).some(shown);
+  }
+  // A dialog from the desktop view (one without a sheet of its own): the desktop's own controller
+  // handling moves the highlight between its buttons, switches and lists, so every choice in it
+  // can be picked, not just its main button.
+  function dialogPad(dlg, name) {
+    if (name === 'b') { if (!dlg.dataset.busy) dlg.remove(); return; }
+    const dir = { up: -1, down: 1, left: 0, right: 0 }[name];
+    if (name !== 'a' && dir === undefined) return;
+    if (!window.deskPad) {
+      if (dir) dialogScroll(dlg, dir);
+      return;
+    }
+    // Nothing lit yet: the first press lights its main button, and A presses it at once, as before.
+    const active = document.activeElement;
+    const lit = $('.pad-focus', dlg) || (active && active !== dlg && dlg.contains(active));
+    if (!lit) {
+      window.deskPad('down');
+      if (name !== 'a') return;
+    }
+    if (dir && dialogReads(dlg, dir)) return dialogScroll(dlg, dir);
+    window.deskPad(name);
+  }
 
   function press(name) {
     if (!TV.on) return false;
     // While the camera is flying into or out of a game, it finishes first.
     if (TV.flying) return true;
-    // A dialog on top (Restart Steam, Switch games): A picks its main button, B closes it.
-    const dlg = $('.scrim');
+    // A dialog on top (Restart Steam, Switch games): the d-pad moves between its choices, A picks,
+    // B closes it. The newest one, when one opened another.
+    const dlg = [...document.querySelectorAll('.scrim')].pop();
     if (dlg) {
-      // Up and down scroll a dialog's long text (What's New), which a controller can't reach otherwise.
-      if (name === 'up' || name === 'down') { dialogScroll(dlg, name === 'down' ? 1 : -1); return true; }
-      if (name === 'b') { if (!dlg.dataset.busy) dlg.remove(); }
-      else if (name === 'a') { const b = $('[data-x="yes"], .btn.main', dlg) || $('[data-x]', dlg); if (b) b.click(); }
+      dialogPad(dlg, name);
       return true;
     }
     if ($('.tv-boot', root)) return true;
@@ -3120,7 +3629,7 @@
         if (!TV.sheet) {
           // Options for the game in focus, or the page's game.
           const gid = (cur && (cur.dataset.hero || cur.dataset.goGame || (cur.dataset.tvact === 'stor' && cur.dataset.id))) || (GAMEVIEWS.includes(TV.view) && TV.arg);
-          if (gid) { sfx('open'); gameSheet(gid); }
+          if (gid) { sfx('open'); loadStartWith(gid).then(() => gameSheet(gid)); }
         }
         break;
       case 'y': {
@@ -3142,11 +3651,16 @@
   }
 
   // Controllers: from the core (Xbox through XInput, PlayStation read directly), with the
-  // window's own gamepad support as a fallback if the core never reports anything.
+  // window's own gamepad support as a fallback, except where it must leave them to the core (padsWindowOff).
   let nativeSeen = false;
   let lastPad = { b: '', t: 0 };
   const BORN = performance.now();
+  // Holding Menu on the desktop view opens Big Picture mode: not in the first few seconds after the
+  // launcher opens, and not while the first-run setup is up.
+  const holdOpensTV = () => document.hasFocus() && performance.now() - BORN > 3000 && !document.querySelector('.oob');
   function pad(b, kind) {
+    // A controller press counts as the player being here (app.js: animations rest when nobody is).
+    if (window.stirred) window.stirred();
     // The same button twice within 70 ms is one press arriving twice (a PlayStation controller
     // read directly and again through Steam Input): only the first counts, and the button icons
     // don't flip between the two.
@@ -3159,7 +3673,25 @@
       S.padKind = kind;
       if (TV.on && !$('.tv-boot', root)) draw(true); // the button icons follow the controller
     }
+    const pb = !TV.on && phoneBp();
+    if (pb && pb.on()) return void pb.pad(b, kind);
+    // Android, the phone layout up: it asks whether to switch to the controller view, switches, or
+    // keeps the phone view and moves around it with the controller (Settings, When a Controller Connects).
+    if (!TV.on && android() && window.phonePad && window.phoneOn && window.phoneOn()) return void window.phonePad(b, kind);
+    if (pb) {
+      if (b !== 'menu-hold') pb.enter(true);
+      return;
+    }
     if (!TV.on) {
+      // Android: a controller in use is Big Picture mode.
+      if (android()) { enter(); return; }
+      // Settings → Controllers, Controller as a Mouse on (pad_desktop false): the desktop view leaves
+      // the controller alone (a player using it as a mouse, its RB a click, would also change the
+      // page), apart from holding Menu for Big Picture mode.
+      if (S.settings.pad_desktop === false) {
+        if (b === 'menu-hold' && holdOpensTV()) enter();
+        return;
+      }
       // The file browser and the first-run setup take the controller while they're up.
       if (window.fbPad && window.fbPad(b)) return;
       if (window.oobPad && window.oobPad(b)) return;
@@ -3168,9 +3700,8 @@
         if (!TV.hinted && !document.querySelector('.oob')) { TV.hinted = true; if (window.toast) toast(t('Hold Menu on your controller to switch to Big Picture mode.')); }
         return;
       }
-      // A controller on the desktop view: holding Menu (Options) for a second opens TV mode. Not in
-      // the first few seconds after the launcher opens, and not while the first-run setup is up.
-      if (b === 'menu-hold' && document.hasFocus() && performance.now() - BORN > 3000 && !document.querySelector('.oob')) enter();
+      // A controller on the desktop view: holding Menu (Options) for a second opens TV mode.
+      if (b === 'menu-hold' && holdOpensTV()) enter();
       else if (!TV.hinted && ['a', 'b', 'up', 'down', 'left', 'right', 'menu'].includes(b) && !document.querySelector('.oob')) { TV.hinted = true; if (window.toast) toast(t('Hold Menu on your controller to switch to Big Picture mode.')); }
       return;
     }
@@ -3191,10 +3722,16 @@
   // A backup for when the launcher's own controller reading isn't there. A timer, not every frame,
   // so an idle window doesn't keep drawing; and it stops for good once the launcher's own works.
   const rested = {};
+  // While a game runs, the window leaves the controller to it until the player switches back here,
+  // as the core does (pads::CAME_BACK): a game that opened behind the launcher reads it too.
+  let padBack = true;
+  T.event.listen('game', ({ payload }) => { if (payload && payload.state === 'running') padBack = false; });
+  window.addEventListener('focus', () => { padBack = true; });
   function pollPads() {
     if (nativeSeen || !navigator.getGamepads) return;
     setTimeout(pollPads, document.hasFocus() && !S.away ? (TV.on ? 16 : 33) : 500);
     if (!document.hasFocus() || S.away) return;
+    if (S.running.size && !padBack) return;
     for (const gp of navigator.getGamepads()) {
       if (!gp) continue;
       const kind = /054c|sony|dualsense|playstation|wireless controller/i.test(gp.id) ? 'ps' : /057e|nintendo|pro controller|joy-con/i.test(gp.id) ? 'nintendo' : /28de|valve|steam/i.test(gp.id) || S.deck ? 'steam' : 'xbox';
@@ -3218,7 +3755,7 @@
       held[k] = now;
     }
   }
-  pollPads();
+  padsAnswer.then((off) => { if (!off) pollPads(); });
 
   // F11 switches between the desktop view and Big Picture mode.
   document.addEventListener('keydown', (e) => {
@@ -3254,13 +3791,158 @@
     if (el.matches('.tv-fcase') && !el.classList.contains('f')) { e.stopPropagation(); return focus(el); }
     e.stopPropagation();
     if (!el.classList.contains('f')) focus(el);
+    // A setting with its choices in a row (Size, Theme, Backdrop): a tap or click on one of them picks
+    // that one. A press anywhere else on the row, or A, still moves to the next.
+    const seg = el.dataset.seg && e.target.closest('.tv-seg > span');
+    if (seg) {
+      const all = $$('.tv-seg > span', el), to = all.indexOf(seg), at = all.findIndex((x) => x.classList.contains('on'));
+      if (to >= 0 && at >= 0) return to === at ? sfx('select') : segStep(el.dataset.tvact, to - at);
+    }
     activate(el);
+  });
+
+  // Touch screens (Android): drag a page up and down, or a row of games sideways, as the d-pad
+  // moves them. A tap is a click, so it picks and opens like a mouse; a drag never counts as one.
+  // Sizes are measured once when the finger lands and moves are drawn once a frame, so a drag never
+  // lays the page out again; past either end it gives a little and springs back, and a flick carries
+  // on and slows down, as a phone's own lists do.
+  const touch = { at: null, dragEnd: 0, frame: 0 };
+  const rowX = (r) => -new DOMMatrixReadOnly(getComputedStyle(r).transform).m41 || 0;
+  const FLING = 'transform .8s cubic-bezier(.16,1,.3,1)';
+  // How far past an end the page goes for a pull: less and less the further it's pulled.
+  const give = (over, room) => room * 0.22 * (1 - 1 / (over / room * 0.5 + 1));
+  const drawDrag = () => {
+    touch.frame = 0;
+    const at = touch.at;
+    if (!at || !at.axis) return;
+    const want = at.axis === 'y' ? at.y0 - at.dy : at.x0 - at.dx;
+    const max = at.max, room = at.room;
+    const v = want < 0 ? -give(-want, room) : want > max ? max + give(want - max, room) : want;
+    at.now = v;
+    if (at.flow) { FLOW.pos = at.flow.p0 - at.dx / at.flow.step; flowPaint(); return; }
+    if (at.axis === 'y') {
+      if (v >= 0 && v <= max) return setScroll(v);
+      at.sc.style.transform = `translateY(${-v}px)`;
+      return;
+    }
+    at.row.style.transform = `translateX(${-v}px)`;
+  };
+  root.addEventListener('touchstart', (e) => {
+    if (e.touches.length !== 1 || TV.sheet) { touch.at = null; return; }
+    const p = e.touches[0];
+    const row = e.target.closest('.tv-row');
+    touch.at = { x: p.clientX, y: p.clientY, row, axis: '', dx: 0, dy: 0, trail: [[performance.now(), p.clientX, p.clientY]] };
+    root.classList.remove('mouse-off');
+  }, { passive: true });
+  root.addEventListener('touchmove', (e) => {
+    const at = touch.at;
+    if (!at || TV.sheet) return;
+    const p = e.touches[0];
+    const k = TV.k || 1;
+    at.dx = (p.clientX - at.x) / k;
+    at.dy = (p.clientY - at.y) / k;
+    const now = performance.now();
+    at.trail.push([now, p.clientX, p.clientY]);
+    while (at.trail.length > 2 && now - at.trail[0][0] > 100) at.trail.shift();
+    if (!at.axis) {
+      if (Math.abs(at.dx) < 14 && Math.abs(at.dy) < 14) return;
+      at.axis = at.row && Math.abs(at.dx) > Math.abs(at.dy) ? 'x' : 'y';
+      // Measured once for the whole drag.
+      if (at.axis === 'y') {
+        at.sc = $('#tv-scroll', root);
+        if (!at.sc) { touch.at = null; return; }
+        const reg = at.sc.parentElement;
+        at.y0 = TV.scrollY || 0;
+        at.max = heldMax = Math.max(0, at.sc.scrollHeight - reg.clientHeight + 40);
+        at.room = reg.clientHeight;
+        at.sc.style.transition = 'none';
+      } else if (at.row.classList.contains('tv-flow-row')) {
+        // Cover Flow: the row itself never moves; the finger moves the point the cases are laid out
+        // around, one case per case-width dragged, and lets go on the nearest one.
+        if (FLOW.row !== at.row) { FLOW.row = at.row; FLOW.items = $$('.tv-fcase', at.row); }
+        if (!FLOW.items.length) { touch.at = null; return; }
+        if (FLOW.raf) { cancelAnimationFrame(FLOW.raf); FLOW.raf = 0; FLOW.last = 0; }
+        at.flow = { p0: FLOW.pos, step: (FLOW_X[1] - FLOW_X[0]) * flowK() };
+      } else {
+        const view = at.row.parentElement;
+        at.x0 = rowX(at.row);
+        at.max = Math.max(0, at.row.scrollWidth - (view.clientWidth - SX * 2));
+        at.room = view.clientWidth;
+        at.row.style.transition = 'none';
+      }
+    }
+    if (!touch.frame) touch.frame = requestAnimationFrame(drawDrag);
+  }, { passive: true });
+  const touchDone = () => {
+    const at = touch.at;
+    touch.at = null;
+    heldMax = null;
+    if (touch.frame) { cancelAnimationFrame(touch.frame); touch.frame = 0; }
+    if (!at || !at.axis) return;
+    touch.dragEnd = performance.now();
+    // The flick's speed over its last tenth of a second, carried on for about a third of a second.
+    const tr = at.trail, a = tr[0], b = tr[tr.length - 1], dt = Math.max(16, b[0] - a[0]), k = TV.k || 1;
+    const speed = ((at.axis === 'y' ? b[2] - a[2] : b[1] - a[1]) / k) / dt;
+    const fresh = performance.now() - b[0] < 80;
+    if (at.flow) {
+      const n = FLOW.items.length, go = FLOW.pos - (fresh ? speed * 320 : 0) / at.flow.step;
+      const el = FLOW.items[Math.max(0, Math.min(n - 1, Math.round(go)))];
+      if (el) focus(el); else flowPaint();
+      return;
+    }
+    const from = at.now == null ? (at.axis === 'y' ? at.y0 : at.x0) : at.now;
+    const to = Math.max(0, Math.min(at.max, from - (fresh ? speed * 320 : 0)));
+    if (at.axis === 'y') {
+      at.sc.style.transition = FLING;
+      setScroll(to);
+      setTimeout(() => { if (!touch.at && at.sc.style.transition === FLING) at.sc.style.transition = ''; }, 820);
+    } else {
+      at.row.style.transition = FLING;
+      at.row.style.transform = `translateX(${-to}px)`;
+      setTimeout(() => { if (at.row.style.transition === FLING) at.row.style.transition = ''; }, 820);
+    }
+  };
+  root.addEventListener('touchend', touchDone, { passive: true });
+  root.addEventListener('touchcancel', touchDone, { passive: true });
+  // The click a browser sends at the end of a drag is dropped.
+  root.addEventListener('click', (e) => {
+    if (performance.now() - touch.dragEnd > 350) return;
+    e.stopPropagation();
+    e.preventDefault();
+  }, true);
+
+  // Android's Back (the gesture or the button) is B: back a page, and on Home the way out.
+  let backHooked = false;
+  function hookAndroidBack() {
+    const app = window.__TAURI__ && window.__TAURI__.app;
+    if (backHooked || !android() || !app || !app.onBackButtonPress) return;
+    backHooked = true;
+    // Big Picture: B. The phone layout: back a page, and from Home, out of the way like any app.
+    app.onBackButtonPress(() => {
+      if (TV.on) return press('b');
+      if (window.phoneBp && window.phoneBp.on()) return window.phoneBp.back();
+      if (window.phoneOn && window.phoneOn() && !window.phoneBack()) invoke('android_to_back').catch(() => {});
+    }).catch(() => { backHooked = false; });
+  }
+  window.hookAndroidBack = hookAndroidBack;
+  // Android tells the page about a controller once a button on it is pressed: that press switches to
+  // Big Picture mode. With the last controller gone, a phone goes back to the phone layout.
+  addEventListener('gamepadconnected', () => {
+    if (!android() || TV.on || !window.phoneOn || !window.phoneOn()) return;
+    if (window.phonePadHello) return window.phonePadHello();
+    if (phoneBp()) phoneBp().enter(true); else enter();
+  });
+  addEventListener('gamepaddisconnected', () => {
+    if (!android() || padHere()) return;
+    if (TV.on) leave();
+    else if (phoneBp()) phoneBp().padGone();
   });
 
   // Keep the pages current while things happen elsewhere.
   let redraw = 0;
   const soon = () => { if (!TV.on || TV.booting || $('.tv-boot', root)) return; clearTimeout(redraw); redraw = setTimeout(() => draw(true), 120); };
-  T.event.listen('install', ({ payload: p }) => { if (['done', 'error', 'cancelled', 'prepare', 'queued', 'unpack', 'clone', 'verify', 'backup'].includes(p.phase) || (p.phase === 'download' && !TV.dl[p.id])) { TV.dl[p.id] = p.phase === 'download'; setTimeout(soon, 300); } });
+  window.tvSoon = soon;
+  onInstall(({ payload: p }) => { if (['done', 'error', 'cancelled', 'prepare', 'queued', 'unpack', 'clone', 'verify', 'installing', 'backup'].includes(p.phase) || (p.phase === 'download' && !TV.dl[p.id])) { TV.dl[p.id] = p.phase === 'download'; setTimeout(soon, 300); } });
   // A logo that doesn't load becomes the name, sized to fit.
   root.addEventListener('error', (e) => { if (e.target && e.target.classList && e.target.classList.contains('tv-logo')) setTimeout(fitAll, 0); }, true);
   T.event.listen('game', () => setTimeout(soon, 300));

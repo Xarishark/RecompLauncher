@@ -44,6 +44,9 @@ pub struct Facts<'a> {
     pub rows: &'a [Row],
     /// The release its last setup that worked finished on: `Installed::set_up`, or one game's own.
     pub set_up: &'a str,
+    /// Its last build was cut short (`Installed::build_cut`, or one game's own): not finished,
+    /// whatever files it left.
+    pub cut: bool,
     /// The program the player picked (Set Game Executable) starts instead of the profile's.
     pub own_program: bool,
     /// Easy Setup is skipped for this game.
@@ -106,11 +109,11 @@ pub fn of(f: &Facts) -> Status {
         return ready("skipped");
     }
     let main = p.main_input().map(|i| i.id.as_str());
-    let missing: Vec<&Row> = f.rows.iter().filter(|r| r.active && !r.optional && !r.runtime && r.path.is_none()).collect();
-    // Settings only (the game finds its copy itself): only the files the manifest names as inputs,
-    // and a copy only its own setup takes, are asked for.
+    let missing: Vec<&Row> = f.rows.iter().filter(|r| r.active && !r.optional && !r.runtime && r.path.is_none() && !r.included).collect();
+    // Settings only (the game finds its copy itself): only the files the manifest names as inputs
+    // are asked for.
     if p.start.is_none() {
-        let asked = |r: &&&Row| p.inputs.iter().any(|i| i.id == r.id && (!i.lifted || i.for_setup));
+        let asked = |r: &&&Row| p.inputs.iter().any(|i| i.id == r.id && !i.lifted);
         return match missing.iter().find(asked) {
             Some(r) if Some(r.id.as_str()) == main => needs("copy", r.label.clone()),
             Some(r) => needs("files", r.label.clone()),
@@ -118,7 +121,8 @@ pub fn of(f: &Facts) -> Status {
         };
     }
     let run = needs_run(p);
-    let finished = p.build_done(&g.path) != Some(false);
+    // A build cut short may have left every file `prepare.done` lists, half written.
+    let finished = !f.cut && p.build_done(&g.path) != Some(false);
     let here = run && set_up_on_this_release(f);
     let changed = run && !f.set_up.is_empty() && f.set_up != g.tag;
     // Set up on this release and its build is all there: only the files its start reads are needed.
@@ -149,7 +153,8 @@ pub fn of(f: &Facts) -> Status {
         return needs("build_missing", gone.display().to_string());
     }
     if !finished {
-        return needs("rebuild", "");
+        // "cut": its last build was stopped partway, which Play and the page say.
+        return needs("rebuild", if f.cut { "cut" } else { "" });
     }
     let main_gone = main.is_some_and(|m| f.rows.iter().any(|r| r.id == m && r.path.is_none()));
     ready(if main_gone { "built" } else { "ready" })
@@ -183,7 +188,7 @@ mod tests {
     /// The answer for a game as Play and the page get it: its rows read from what's picked.
     fn answer(p: &Profile, g: &Installed, own_program: bool, skipped: bool) -> Status {
         let rows = crate::inputs::rows(p, g, &g.path).unwrap();
-        of(&Facts { profile: p, game: g, rows: &rows, set_up: &g.set_up, own_program, skipped })
+        of(&Facts { profile: p, game: g, rows: &rows, set_up: &g.set_up, cut: g.build_cut, own_program, skipped })
     }
 
     fn status(p: &Profile, g: &Installed) -> Status {
@@ -246,6 +251,30 @@ mod tests {
         // (changed: a new release, so Play says it's finishing the update)
         assert_eq!(status(&built_from_copy(), &g), needs_after_update("rebuild", ""));
         assert!(g.setup_inputs.contains_key("game"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Built on this release, then built again (Set Up Again) and stopped partway: the files its
+    /// build lists are all there, half written.
+    #[test]
+    fn a_build_cut_short_on_the_same_release_builds_again() {
+        let d = dir("cut");
+        let mut g = set_up(&d);
+        let mut p = built_from_copy();
+        p.prepare.as_mut().unwrap().done = vec!["{install}/Hookshot/image.bin".into()];
+        fs::write(d.join("Hookshot").join("image.bin"), b"half").unwrap();
+        g.build_cut = true;
+        assert_eq!(status(&p, &g), needs("rebuild", "cut"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_build_cut_short_after_an_update_still_finishes_the_update() {
+        let d = dir("cut-update");
+        let mut g = set_up(&d);
+        g.tag = "v3".into();
+        g.build_cut = true;
+        assert_eq!(status(&built_from_copy(), &g), needs_after_update("rebuild", ""));
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -369,15 +398,20 @@ mod tests {
     }
 
     #[test]
-    fn a_settings_only_profile_asks_only_for_a_copy_its_own_setup_takes() {
-        let d = dir("settings-only");
-        let mut g = set_up(&d);
-        g.setup_inputs.clear();
-        let p = profile(serde_json::json!({ "game": { "kind": "folder", "label": "Your copy" } }));
+    fn a_required_update_the_nup_holds_is_not_asked_for() {
+        let d = dir("update-in-nup");
+        let g = set_up(&d);
+        let p = profile(serde_json::json!({
+            "inputs": [
+                { "id": "game", "label": "Your .nup", "formats": [{ "type": "file", "extensions": ["nup"] }] },
+                { "id": "update", "label": "The update", "role": "update", "formats": [{ "type": "file", "extensions": ["nsp"] }] }
+            ],
+            "start": { "program": ["game.exe"], "args": ["{game}", "{input:update}"] }
+        }));
+        assert_eq!(status(&p, &g), needs("files", "The update"));
+        let base = 0x0100_f430_08c4_4000u64;
+        fs::write(d.join("game.nup"), crate::nup::tests::titles(&[(base, 0), (base, 65536)])).unwrap();
         assert_eq!(status(&p, &g), ready("ready"));
-        let mut p = p;
-        p.inputs[0].for_setup = true;
-        assert_eq!(status(&p, &g), needs("copy", "Your copy"));
         let _ = fs::remove_dir_all(&d);
     }
 
