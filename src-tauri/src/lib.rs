@@ -10963,24 +10963,13 @@ fn emulator_folders(st: State<'_, App>) -> Vec<emus::Found> {
     emus::find().into_iter().filter(|f| !have.iter().any(|h| emus::within(&f.path, h))).collect()
 }
 
-/// ~/Games/ROMs, made if it isn't there, on every system: a ROM folder that needs no picker (the
-/// Flatpak reads it directly, as its sandbox allows ~/Games). It gets a folder for each console, so
-/// the player knows where each game goes and the launcher knows the console of a file that doesn't say.
+/// ~/Games/ROMs, made if it isn't there: a ROM folder the Flatpak reads directly (its sandbox
+/// allows ~/Games), without the system's picker.
 #[tauri::command(async)]
 fn games_rom_folder() -> Res<String> {
-    let dir = roms::managed_root().ok_or_else(|| Error::Msg("Couldn't find your home folder.".into()))?;
-    roms::make_console_folders(&dir).map_err(|_| Error::Msg("Couldn't create the ROMs folder in Games.".into()))?;
+    let dir = dirs::home_dir().ok_or_else(|| Error::Msg("Couldn't find your home folder.".into()))?.join("Games/ROMs");
+    std::fs::create_dir_all(&dir).map_err(|_| Error::Msg("Couldn't create the ROMs folder in Games.".into()))?;
     Ok(dir.to_string_lossy().to_string())
-}
-
-/// How ~/Games/ROMs stands, for its button in Settings: "missing" (Create), "fix" when a console
-/// folder in it was renamed or deleted (Fix), "ready" when it's whole; and whether it's in the list
-/// of ROM folders. Nothing is made here: only the player's press does that, by games_rom_folder.
-#[tauri::command(async)]
-fn games_rom_state(st: State<'_, App>) -> Res<Value> {
-    let dir = roms::managed_root().ok_or_else(|| Error::Msg("Couldn't find your home folder.".into()))?;
-    let listed = st.lib.lock().unwrap().settings.rom_dirs.contains(&dir);
-    Ok(json!({ "path": dir.to_string_lossy(), "state": roms::console_folders_state(&dir), "listed": listed }))
 }
 
 /// For the page as it starts: a game a link asked for before it was ready, once.
@@ -11783,7 +11772,6 @@ pub fn run() {
             android_copies,
             android_cloud_saves,
             android_log,
-            games_rom_state,
             rom_games,
             rom_parts,
             rom_pair,

@@ -521,42 +521,6 @@ pub fn copy_ids(app: &Value) -> Vec<String> {
     list.into_iter().map(id_key).filter(|k| k.len() >= 3).collect()
 }
 
-/// The folder each console's games go in, inside a ROM folder the launcher sets up (~/Games/ROMs).
-/// The names are the ones ES-DE and EmuDeck use, so a player who has those already shares one tree.
-/// They're only made to help the player sort their files. The scanner reads them like any folder
-/// of the player's own: what a file is comes from the file, and a folder name only settles a disc
-/// it can't tell apart by itself (`folder_kind`).
-pub const CONSOLE_FOLDERS: [(&str, &str); 30] = [
-    ("n64", "n64"), ("snes", "snes"), ("nes", "nes"), ("gb", "gb"), ("gbc", "gbc"), ("gba", "gba"),
-    ("ds", "nds"), ("3ds", "n3ds"), ("vb", "virtualboy"), ("gc", "gc"), ("wii", "wii"), ("wiiu", "wiiu"),
-    ("switch", "switch"), ("switch2", "switch2"), ("ps1", "psx"), ("ps2", "ps2"), ("ps3", "ps3"), ("ps4", "ps4"),
-    ("ps5", "ps5"), ("psp", "psp"), ("xbox", "xbox"), ("x360", "xbox360"), ("genesis", "genesis"), ("s32x", "sega32x"),
-    ("gg", "gamegear"), ("sms", "mastersystem"), ("saturn", "saturn"), ("dc", "dreamcast"), ("amiga", "amiga"), ("arcade", "arcade"),
-];
-
-/// A folder for each console inside `root`. Ones already there are left as they are.
-pub fn make_console_folders(root: &Path) -> std::io::Result<()> {
-    for (_, folder) in CONSOLE_FOLDERS {
-        fs::create_dir_all(root.join(folder))?;
-    }
-    Ok(())
-}
-
-/// How a ROM folder the launcher set up stands: "missing" when the folder is gone, "fix" when a
-/// console folder in it is (renamed or deleted), "ready" when it's whole.
-pub fn console_folders_state(root: &Path) -> &'static str {
-    if !root.is_dir() {
-        return "missing";
-    }
-    let whole = CONSOLE_FOLDERS.iter().all(|(_, folder)| root.join(folder).is_dir());
-    if whole { "ready" } else { "fix" }
-}
-
-/// The ROM folder the launcher sets up and keeps by console: ~/Games/ROMs.
-pub fn managed_root() -> Option<PathBuf> {
-    Some(dirs::home_dir()?.join("Games").join("ROMs"))
-}
-
 /// The console a folder the file sits in is named for ("PS2", "Sony - PlayStation 2", "xbox"): the
 /// nearest such folder. "" when none is.
 pub fn folder_kind(p: &Path) -> &'static str {
@@ -2844,44 +2808,6 @@ pub(crate) mod tests {
         let rom = identify(&chd, 60 * 1024 * 1024).unwrap();
         let _ = fs::remove_dir_all(&d);
         assert_eq!(rom.system, "saturn");
-    }
-
-    #[test]
-    fn makes_a_folder_for_each_console() {
-        let d = tmp("console-folders");
-        make_console_folders(&d).unwrap();
-        for (_, folder) in CONSOLE_FOLDERS {
-            assert!(d.join(folder).is_dir(), "{folder}");
-        }
-        // A second time leaves what's there alone.
-        std::fs::write(d.join("psx/Driver.cue"), b"x").unwrap();
-        make_console_folders(&d).unwrap();
-        assert!(d.join("psx/Driver.cue").is_file());
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn a_whole_roms_folder_is_ready() {
-        let d = tmp("console-ready");
-        make_console_folders(&d).unwrap();
-        assert_eq!(console_folders_state(&d), "ready");
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn a_renamed_console_folder_needs_fixing() {
-        let d = tmp("console-fix");
-        make_console_folders(&d).unwrap();
-        std::fs::rename(d.join("psx"), d.join("PlayStation")).unwrap();
-        assert_eq!(console_folders_state(&d), "fix");
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn a_roms_folder_that_is_gone_is_missing() {
-        let d = tmp("console-gone");
-        let _ = std::fs::remove_dir_all(&d);
-        assert_eq!(console_folders_state(&d), "missing");
     }
 
     #[test]

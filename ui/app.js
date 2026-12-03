@@ -5543,30 +5543,6 @@ function selfUpdatesGroup(group, row, sw, ui) {
   const news = row(t('Show What\'s New After an Update'), t('A small card the first time a new version opens. Off: the notes stay in Settings → Changelog.'), sw('whats_new_off', !ui.whats_new_off, t('Show What\'s New After an Update'), 'ui-toggle'));
   return group(t('RecompLauncher Updates'), check + auto + news);
 }
-// The launcher's own ROM folder, Games/ROMs: Create while it isn't there, Ready (nothing to press)
-// while it's whole and listed, Fix once a console folder in it was renamed or deleted. Asked again
-// each time Settings draws it, at most every few seconds, so a change made in the file manager shows.
-function gamesRomRow(row) {
-  const fresh = S.gamesRomAt && Date.now() - S.gamesRomAt < 3000;
-  if (!fresh) {
-    S.gamesRomAt = Date.now();
-    invoke('games_rom_state').then((v) => {
-      const same = JSON.stringify(v) === JSON.stringify(S.gamesRom);
-      S.gamesRom = v;
-      if (!same && S.view === 'settings' && S.setTab === 'library') setSection('library', false);
-    }).catch(() => {});
-  }
-  const g = S.gamesRom;
-  if (!g) return '';
-  const ready = g.state === 'ready' && g.listed;
-  const label = g.state === 'missing' ? t('Create') : g.state === 'fix' ? t('Fix') : ready ? t('Ready') : t('Add');
-  const said = g.state === 'missing' ? t('A folder for each console, to keep your ROMs and disc images tidy. The launcher reads what each file is wherever it\'s kept.')
-    : g.state === 'fix' ? t('A console folder in it was renamed or deleted. Fix makes the missing ones again; your files stay where they are.')
-    : ready ? t('Each console has its folder. Drop your ROMs and disc images in their console\'s folder.')
-    : t('It\'s there, but the launcher doesn\'t look in it yet.');
-  const btn = `<button type="button" class="btn sm${ready ? '' : ' main'}" data-act="rom-games"${ready ? ' disabled' : ''}>${esc(label)}</button>`;
-  return row(t('Games/ROMs'), said, btn);
-}
 // The shared NVIDIA DLSS file, when the launcher keeps one: removing it affects every game that uses it.
 function dlssGroup(group, row) {
   if (S.dlssState === undefined) { S.dlssState = null; invoke('dlss_state').then((v) => { S.dlssState = v; if (S.view === 'settings' && S.setTab === 'library') setSection('library', false); }).catch(() => {}); }
@@ -5698,7 +5674,7 @@ function pageSettings() {
         `<button type="button" class="btn sm" data-act="lib-add">${esc(t('Add a folder'))}</button>`)
         + group(t('Installing'), row(t('Ask Where to Install'), t('Pick the folder for each new game when you install it, Easy Setup too. Off: new games go to the default library.'), sw('ask_where', ui.ask_where, t('Ask Where to Install'), 'ui-toggle'))
           + row(t('Easy Setup'), t('The launcher sets up new games with your copy. Off: they install as they come and you set them up yourself. Games you have keep how they are; change one in its Manage tab.'), sw('easy_skip_all', !ui.easy_skip_all, t('Easy Setup'), 'easy-all')))
-        + group(t('Where do you keep your ROMs?'), `<p class="set-note">${esc(t('Point the launcher at your ROMs, disc images and game backups. It shows which have recomps, sets them up with your copy, and lets you know when a new recomp comes out for one. Files are only read on this PC.'))}</p>${gamesRomRow(row)}
+        + group(t('Where do you keep your ROMs?'), `<p class="set-note">${esc(t('Point the launcher at your ROMs, disc images and game backups. It shows which have recomps, sets them up with your copy, and lets you know when a new recomp comes out for one. Files are only read on this PC.'))}</p>
         ${(st.rom_dirs || []).length ? (st.rom_dirs || []).map((d) => `<div class="set-row"><div class="k"><b class="path">${esc(d)}</b><span>${esc(folderCounts(d))}</span></div><div class="acts"><button type="button" class="btn sm" data-act="folder" data-path="${esc(d)}">${esc(t('Open'))}</button><button type="button" class="btn sm danger" data-act="rom-remove" data-path="${esc(d)}">${esc(t('Remove'))}</button></div></div>`).join('') : `<p class="set-empty">${esc(t('No folders yet.'))}</p>`}
         ${nOwned ? `<p class="set-foot">${esc(tn(nOwned, '1 of your games has a recomp.', '{n} of your games have recomps.'))} <a href="#" data-go="home">${esc(t('See them on Home'))}</a></p>` : ''}
         ${row(t('Add Found Games to the Library'), t('On: recomps for the games it finds go into your Library, ready to set up. Off: they show on Home, and you add the ones you want.'), sw('found_lib_off', !ui.found_lib_off, t('Add Found Games to the Library'), 'found-lib'))}`,
@@ -8875,20 +8851,6 @@ function romIdentify(row) {
   return m;
 }
 
-// Settings' Games/ROMs button: Create makes it and opens it; Fix makes the console folders that
-// went missing again; either way it's in the list of ROM folders afterwards.
-async function setUpGamesRoms() {
-  const fixing = (S.gamesRom || {}).state === 'fix';
-  const p = await invoke('games_rom_folder').catch(fail);
-  if (!p) return;
-  // Asked again as Settings draws once more, so the button shows Ready.
-  S.gamesRomAt = 0;
-  await saveSettings({ rom_dirs: uniq([...(S.settings.rom_dirs || []), p]) });
-  toast(fixing ? t('The missing console folders are back in Games/ROMs.') : t('Games/ROMs is ready, with a folder for each console.'));
-  if (!fixing) invoke('open_folder', { id: null, path: p }).catch(() => {});
-  return scanRoms();
-}
-
 // A big view of one screenshot, with arrows to the others and Share, Show in folder and Delete.
 let viewerClose = null;
 function viewShot(i, list = shotList()) {
@@ -10713,7 +10675,6 @@ async function act(el, e) {
     case 'rom-remove': await saveSettings({ rom_dirs: (S.settings.rom_dirs || []).filter((d) => d !== el.dataset.path) }); return scanRoms();
     case 'rom-scan': return S.romScan ? undefined : scanRoms();
     case 'rom-settings': return setSection('library');
-    case 'rom-games': return setUpGamesRoms();
     case 'rom-id': { const row = (S.romRows || [])[Number(el.dataset.i)]; return row && romIdentify(row); }
     case 'rom-bug': S.reportArea = 'ROM Manager'; return setSection('report');
     case 'rom-con': S.romCon = el.dataset.k; S.romConPicked = true; return render(true);
