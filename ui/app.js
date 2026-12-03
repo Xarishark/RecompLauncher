@@ -8602,7 +8602,7 @@ function pageRoms() {
   if (!keepPick) S.romCon = firstWithGames || all[0] || '';
   const cur = S.romCon;
   // It's a beta: said beside the title, with a way to tell us what went wrong at the top right.
-  const bug = `<button type="button" class="btn sm rm-bug" data-act="rom-bug" title="${esc(t('Opens a new issue on RecompLauncher\'s GitHub, filled in with your launcher version and system'))}"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 7.5V6a3 3 0 0 1 6 0v1.5"/><rect x="7" y="7.5" width="10" height="12" rx="5"/><path d="M12 11v8.5M4 13h3M17 13h3M5 8.5l2.5 1.5M19 8.5 16.5 10M5 18.5l2.5-1.5M19 18.5 16.5 17"/></svg>${esc(t('Report a bug'))}</button>`;
+  const bug = `<button type="button" class="btn sm rm-bug" data-act="rom-bug" title="${esc(t('Opens Report a Problem, with the ROM Manager picked'))}"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 7.5V6a3 3 0 0 1 6 0v1.5"/><rect x="7" y="7.5" width="10" height="12" rx="5"/><path d="M12 11v8.5M4 13h3M17 13h3M5 8.5l2.5 1.5M19 8.5 16.5 10M5 18.5l2.5-1.5M19 18.5 16.5 17"/></svg>${esc(t('Report a Bug'))}</button>`;
   // The title, its Beta tag, Look again and Report a bug share the top line, so the buttons stay at
   // the top right however the text under them wraps. Folders are added and Games/ROMs is made in
   // Settings.
@@ -8787,18 +8787,6 @@ function romIdentify(row) {
   return m;
 }
 
-// A new issue on RecompLauncher's GitHub about the ROM Manager, filled in with the launcher's
-// version, the system and what the page shows. No file names or paths: those are the player's.
-function romBugUrl() {
-  const roms = S.roms || [];
-  const con = S.romCon ? conName(S.romCon) : '';
-  const onCon = roms.filter((r) => romConsole(r) === S.romCon).length;
-  const body = ['**What happened:** ', '', '**What you expected:** ', '',
-    `- RecompLauncher: ${S.version}`, `- System: ${OS_NAME[S.os] || S.os}${S.flatpak ? ' (Flatpak)' : ''}${S.arch ? ` (${S.arch})` : ''}`,
-    `- ROM folders: ${(S.settings.rom_dirs || []).length}, files found: ${roms.length}`,
-    ...(con ? [`- Console open: ${con} (${onCon} files)`] : [])].join('\n');
-  return `https://github.com/elripalda/RecompLauncher/issues/new?title=${encodeURIComponent('ROM Manager: ')}&body=${encodeURIComponent(body)}`;
-}
 // Settings' Games/ROMs button: Create makes it and opens it; Fix makes the console folders that
 // went missing again; either way it's in the list of ROM folders afterwards.
 async function setUpGamesRoms() {
@@ -10642,7 +10630,7 @@ async function act(el, e) {
     case 'rom-settings': return setSection('library');
     case 'rom-games': return setUpGamesRoms();
     case 'rom-id': { const row = (S.romRows || [])[Number(el.dataset.i)]; return row && romIdentify(row); }
-    case 'rom-bug': return invoke('open_url', { url: romBugUrl() }).then(() => toast(t('The report is filled in. Say what happened, then submit it on the page.'))).catch(fail);
+    case 'rom-bug': S.reportArea = 'ROM Manager'; return setSection('report');
     case 'rom-con': S.romCon = el.dataset.k; S.romConPicked = true; return render(true);
     case 'rom-allcons': S.romAllCons = !S.romAllCons; return render(true);
     case 'rom-emus': return emuFolders();

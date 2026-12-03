@@ -6,7 +6,7 @@
   const MOODS = [['great', N_('Great')], ['good', N_('Good')], ['rough', N_('Rough')], ['broken', N_('Broken')]];
   const AREAS = [['Home and Discover', N_('Home and Catalog')], ['Installing and updates', N_('Installing and updates')], ['Playing a game', N_('Playing a game')],
     ['Big Picture mode', N_('Big Picture mode')], ['Saves and cloud saves', N_('Saves and cloud saves')], ['Account and signing in', N_('Account and signing in')],
-    ['Settings', N_('Settings')], ['Something else', N_('Something else')]];
+    ['Settings', N_('Settings')], ['ROM Manager', N_('ROM Manager')], ['Something else', N_('Something else')]];
   const fb = () => (S.betaFb = S.betaFb || { kind: 'bug', area: 'Something else', mood: '', text: '', contact: '', attach: true, sent: false, busy: false, game: '' });
   // The installed games, by name, for "Which game?".
   const games = () => Object.values(S.library || {}).map((g) => ({ id: g.id, name: (typeof libApp === 'function' ? libApp(g).name : g.name) || g.id })).sort((a, b) => a.name.localeCompare(b.name));
@@ -43,6 +43,8 @@
   window.reportSection = (group) => {
     const f = fb();
     if (S.reportGame) { Object.assign(f, { game: S.reportGame, kind: 'bug', area: 'Playing a game', sent: false }); S.reportGame = ''; }
+    // The ROM Manager's Report a Bug: the form opens about it, with no game picked.
+    if (S.reportArea) { Object.assign(f, { game: '', kind: 'bug', area: S.reportArea, sent: false }); S.reportArea = ''; }
     return group(t('Report a Problem'), `<p class="muted" style="margin:0 0 12px">${esc(t('It goes straight to the developer. Pick the game if it\'s about one: its last log and how the launcher started it go along.'))}</p><div data-fb>${form()}</div>`);
   };
 
