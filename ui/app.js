@@ -5513,7 +5513,7 @@ function gamesRomRow(row) {
   if (!g) return '';
   const ready = g.state === 'ready' && g.listed;
   const label = g.state === 'missing' ? t('Create') : g.state === 'fix' ? t('Fix') : ready ? t('Ready') : t('Add');
-  const said = g.state === 'missing' ? t('A folder for each console, to drop your ROMs and disc images in. The launcher knows a game\'s console by the folder it\'s in.')
+  const said = g.state === 'missing' ? t('A folder for each console, to keep your ROMs and disc images tidy. The launcher reads what each file is wherever it\'s kept.')
     : g.state === 'fix' ? t('A console folder in it was renamed or deleted. Fix makes the missing ones again; your files stay where they are.')
     : ready ? t('Each console has its folder. Drop your ROMs and disc images in their console\'s folder.')
     : t('It\'s there, but the launcher doesn\'t look in it yet.');

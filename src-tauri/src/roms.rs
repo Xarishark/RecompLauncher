@@ -523,6 +523,9 @@ pub fn copy_ids(app: &Value) -> Vec<String> {
 
 /// The folder each console's games go in, inside a ROM folder the launcher sets up (~/Games/ROMs).
 /// The names are the ones ES-DE and EmuDeck use, so a player who has those already shares one tree.
+/// They're only made to help the player sort their files. The scanner reads them like any folder
+/// of the player's own: what a file is comes from the file, and a folder name only settles a disc
+/// it can't tell apart by itself (`folder_kind`).
 pub const CONSOLE_FOLDERS: [(&str, &str); 30] = [
     ("n64", "n64"), ("snes", "snes"), ("nes", "nes"), ("gb", "gb"), ("gbc", "gbc"), ("gba", "gba"),
     ("ds", "nds"), ("3ds", "n3ds"), ("vb", "virtualboy"), ("gc", "gc"), ("wii", "wii"), ("wiiu", "wiiu"),
@@ -554,26 +557,9 @@ pub fn managed_root() -> Option<PathBuf> {
     Some(dirs::home_dir()?.join("Games").join("ROMs"))
 }
 
-/// The console of a folder of the launcher's own structure: a console folder right inside the
-/// managed root. A folder of the same name anywhere else says nothing, so the player's own
-/// folders are read as they always were.
-fn managed_console(dir: &Path, managed: Option<&Path>) -> Option<&'static str> {
-    let root = managed?;
-    if dir.parent() != Some(root) {
-        return None;
-    }
-    let name = dir.file_name()?.to_str()?;
-    CONSOLE_FOLDERS.iter().find(|(_, folder)| name.eq_ignore_ascii_case(folder)).map(|(kind, _)| *kind)
-}
-
 /// The console a folder the file sits in is named for ("PS2", "Sony - PlayStation 2", "xbox"): the
 /// nearest such folder. "" when none is.
 pub fn folder_kind(p: &Path) -> &'static str {
-    folder_kind_in(p, managed_root().as_deref())
-}
-
-/// `folder_kind`, with the launcher's managed ROM folder given (tests use their own).
-fn folder_kind_in(p: &Path, managed: Option<&Path>) -> &'static str {
     const WORDS: [(&str, &str); 30] = [
         ("arcade", "arcade"), ("mame", "arcade"), ("fbneo", "arcade"), ("fba", "arcade"), ("finalburn", "arcade"),
         ("xbox 360", "x360"), ("xbox360", "x360"), ("x360", "x360"), ("original xbox", "xbox"), ("ogxbox", "xbox"), ("xbox", "xbox"),
@@ -590,10 +576,6 @@ fn folder_kind_in(p: &Path, managed: Option<&Path>) -> &'static str {
     };
     for dir in p.ancestors().skip(1) {
         let Some(n) = dir.file_name().and_then(|n| n.to_str()) else { continue };
-        // The launcher's own console folders ("saturn", "n3ds") say it exactly.
-        if let Some(kind) = managed_console(dir, managed) {
-            return kind;
-        }
         let n = n.to_lowercase().replace(['_', '-'], " ");
         if let Some((_, k)) = WORDS.iter().find(|(w, _)| word(&n, w)) {
             return *k;
@@ -2852,20 +2834,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_launchers_console_folders_name_their_console() {
-        let root = Some(Path::new("/home/me/Games/ROMs"));
-        assert_eq!(folder_kind_in(Path::new("/home/me/Games/ROMs/saturn/Baroque (Japan).chd"), root), "saturn");
-        assert_eq!(folder_kind_in(Path::new("/home/me/Games/ROMs/n3ds/Game.cia"), root), "3ds");
-        assert_eq!(folder_kind_in(Path::new("/home/me/Games/ROMs/xbox360/Black/Black.iso"), root), "x360");
-    }
-
-    #[test]
-    fn a_console_folder_of_the_players_own_says_nothing_new() {
-        let root = Some(Path::new("/home/me/Games/ROMs"));
-        assert_eq!(folder_kind_in(Path::new("/mnt/stuff/saturn/Baroque (Japan).chd"), root), "");
-        assert_eq!(folder_kind_in(Path::new("/home/me/Games/ROMs/backup/saturn/Baroque.chd"), root), "");
-        // What a folder's name said before stays as it was.
-        assert_eq!(folder_kind_in(Path::new("/mnt/stuff/ps2/Black.iso"), root), "ps2");
+    fn the_launchers_console_folders_decide_nothing_new() {
+        // The folders are only made for the player: one of them counts no more than the player's own.
+        let home = dirs::home_dir().unwrap();
+        let saturn = home.join("Games/ROMs/saturn/Baroque (Japan).chd");
+        assert_eq!(folder_kind(&saturn), "");
     }
 
     #[test]
