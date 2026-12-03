@@ -8525,11 +8525,18 @@ const romWhere = (r) => (r.size ? String(r.path).replace(/[\\/][^\\/]*$/, '') : 
 // A path short enough for a list: its last two parts ("…/xbox360/Lost Odyssey Disc 1.iso").
 const romShortPath = (p) => { const parts = String(p).split(/[\\/]/).filter(Boolean); return parts.length > 2 ? '…/' + parts.slice(-2).join('/') : parts.join('/'); };
 // "Discs 1–4", "Discs 1, 2, 4" or "Disc 2", from the disc numbers the names give.
-function discRange(nums) {
-  if (nums.length === 1) return tf('Disc {n}', { n: nums[0] });
+// `of` is how many discs the names say the set has ("Disc 1 of 4"), 0 when none says. It's shown
+// only when some of those are missing, so a whole set reads as "Discs 1–4"; without it nothing
+// claims how big the set is.
+function discRange(nums, of) {
+  const short = of > 0 && nums.length < of;
   const inOrder = nums.every((n, i) => !i || n === nums[i - 1] + 1);
-  if (inOrder) return tf('Discs {from}–{to}', { from: nums[0], to: nums[nums.length - 1] });
-  return tf('Discs {list}', { list: nums.join(', ') });
+  const from = nums[0];
+  const to = nums[nums.length - 1];
+  const list = nums.join(', ');
+  if (nums.length === 1) return short ? tf('Disc {n} of {of}', { n: from, of }) : tf('Disc {n}', { n: from });
+  if (inOrder) return short ? tf('Discs {from}–{to} of {of}', { from, to, of }) : tf('Discs {from}–{to}', { from, to });
+  return short ? tf('Discs {list} of {of}', { list, of }) : tf('Discs {list}', { list });
 }
 // What a game's copies add up to: "Discs 1–4 · 1 update · 3 DLC", "4 copies · 1 update". Only what
 // the names say: nothing here claims a set is complete.
@@ -8540,7 +8547,8 @@ function romSummary(copies) {
   const updates = parts.filter((p) => p.kind === 'update').length;
   const dlc = parts.filter((p) => p.kind === 'dlc').length;
   const out = [];
-  if (discs.length) out.push(discRange(discs));
+  const of = Math.max(0, ...parts.filter((p) => p.kind === 'game').map((p) => p.of || 0));
+  if (discs.length) out.push(discRange(discs, of));
   if (plain) out.push(discs.length ? tn(plain, '1 more copy', '{n} more copies') : tn(plain, '1 copy', '{n} copies'));
   if (updates) out.push(tn(updates, '1 update', '{n} updates'));
   if (dlc) out.push(tn(dlc, '1 DLC', '{n} DLC'));
