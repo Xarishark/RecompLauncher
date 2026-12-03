@@ -560,12 +560,12 @@ pub fn managed_root() -> Option<PathBuf> {
 /// The console a folder the file sits in is named for ("PS2", "Sony - PlayStation 2", "xbox"): the
 /// nearest such folder. "" when none is.
 pub fn folder_kind(p: &Path) -> &'static str {
-    const WORDS: [(&str, &str); 30] = [
+    const WORDS: [(&str, &str); 31] = [
         ("arcade", "arcade"), ("mame", "arcade"), ("fbneo", "arcade"), ("fba", "arcade"), ("finalburn", "arcade"),
         ("xbox 360", "x360"), ("xbox360", "x360"), ("x360", "x360"), ("original xbox", "xbox"), ("ogxbox", "xbox"), ("xbox", "xbox"),
         ("playstation 2", "ps2"), ("playstation2", "ps2"), ("ps2", "ps2"), ("playstation portable", "psp"), ("psp", "psp"),
         ("playstation 3", "ps3"), ("ps3", "ps3"), ("playstation 1", "ps1"), ("psx", "ps1"), ("ps1", "ps1"), ("psone", "ps1"), ("playstation", "playstation"),
-        ("gamecube", "gc"), ("ngc", "gc"), ("gc", "gc"), ("wii u", "wiiu"), ("wiiu", "wiiu"), ("wii", "wii"), ("dreamcast", "dc"),
+        ("gamecube", "gc"), ("ngc", "gc"), ("gc", "gc"), ("wii u", "wiiu"), ("wiiu", "wiiu"), ("wii", "wii"), ("dreamcast", "dc"), ("saturn", "saturn"),
     ];
     let word = |text: &str, w: &str| {
         let b = text.as_bytes();
@@ -2823,6 +2823,7 @@ pub(crate) mod tests {
         assert_eq!(folder_kind(Path::new("E:/xbox/backups/ps2/Black.iso")), "ps2");
         assert_eq!(folder_kind(Path::new("E:/Games/Black.iso")), "");
         assert_eq!(folder_kind(Path::new("E:/Gamecube Stuff/gcc/Black.iso")), "gc");
+        assert_eq!(folder_kind(Path::new("E:/Roms/Sega Saturn/Baroque (Japan).chd")), "saturn");
         // A PS2 disc never matches an original Xbox recomp; one of two only matches those two.
         let r = |p: &str, sys: &str| RomFile { path: PathBuf::from(p), system: sys.into(), title: "Black".into(), region: String::new(), size: 1 << 30 };
         assert!(!fits(&r("D:/Roms/PS2/Black (USA).iso", "ps2"), "xbox"));
@@ -2834,11 +2835,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_launchers_console_folders_decide_nothing_new() {
-        // The folders are only made for the player: one of them counts no more than the player's own.
-        let home = dirs::home_dir().unwrap();
-        let saturn = home.join("Games/ROMs/saturn/Baroque (Japan).chd");
-        assert_eq!(folder_kind(&saturn), "");
+    fn a_chd_in_a_saturn_folder_is_a_saturn_disc() {
+        // A .chd is compressed, so what's on the disc can't be read: its folder says the console.
+        let d = tmp("saturn-chd");
+        fs::create_dir_all(d.join("Saturn")).unwrap();
+        let chd = d.join("Saturn/Baroque (Japan).chd");
+        fs::write(&chd, b"MComprHD").unwrap();
+        let rom = identify(&chd, 60 * 1024 * 1024).unwrap();
+        let _ = fs::remove_dir_all(&d);
+        assert_eq!(rom.system, "saturn");
     }
 
     #[test]
@@ -2877,17 +2882,6 @@ pub(crate) mod tests {
         let d = tmp("console-gone");
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(console_folders_state(&d), "missing");
-    }
-
-    #[test]
-    fn a_disc_image_in_a_saturn_folder_elsewhere_stays_unknown() {
-        let d = tmp("console-disc");
-        std::fs::create_dir_all(d.join("saturn")).unwrap();
-        let chd = d.join("saturn/Baroque (Japan).chd");
-        std::fs::write(&chd, b"MComprHD").unwrap();
-        let rom = identify(&chd, 60 * 1024 * 1024).unwrap();
-        assert_eq!(rom.system, "");
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
