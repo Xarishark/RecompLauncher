@@ -8,6 +8,7 @@ const app = fs.readFileSync(path.join(__dirname, '../ui/app.js'), 'utf8');
 const tv = fs.readFileSync(path.join(__dirname, '../ui/tv.js'), 'utf8');
 const topFn = (name) => app.match(new RegExp(`^function ${name}\\([^]*?^}`, 'm'))[0];
 const topConst = (name) => app.match(new RegExp(`^const ${name} = .*$`, 'm'))[0];
+const topBlock = (name) => app.match(new RegExp(`^const ${name} = \\{[^]*?^\\};`, 'm'))[0];
 const tvFn = (name) => tv.match(new RegExp(`^  (?:async )?function ${name}\\([^]*?^  }`, 'm'))[0];
 
 const helpers = {
@@ -74,6 +75,8 @@ function tvPage(more = {}) {
     backdrop: () => '', bar: () => '', region: (s) => s, pageHead: (s) => s, hints: () => '',
     libAppOf: (id) => ({ id, name: id }), media: String, SCAN_TIP: '', progress: () => '', cleanMsg: String,
     scanInfo: () => ({ cls: 'ok', ic: '✓', text: 'Safe' }),
+    // The Check for Updates line has its own tests in tv-downloads.test.cjs.
+    checkAllState: () => ({ look: '', label: '' }), checkedAgo: () => '', checkAllIcon: () => '',
   });
   vm.runInContext(topFn('latestPerGame') + topFn('buildsNow') + topFn('buildPct') + topFn('buildLine') + topFn('buildBar') + tvFn('scanTag') + tvFn('pageDownloads'), c);
   return c.pageDownloads();
@@ -115,7 +118,7 @@ function desktopPage(hist, library, more = {}) {
     updateBuildDue: (id) => (more.due || []).includes(id),
   });
   const consts = ['INFO_I', 'BUILT_I', 'BUILT_TIP', 'CHEV_D', 'XS', 'when', 'clockOf', 'canPause'].map(topConst).join('\n');
-  const code = consts + topFn('latestPerGame') + topFn('dayOf') + topFn('withNewVer') + topFn('didWhat') + topFn('progLabel') + topFn('progress') + topFn('buildsNow') + topFn('dlTitle') + topFn('pageDownloads');
+  const code = consts + topFn('latestPerGame') + topFn('dayOf') + topFn('withNewVer') + topFn('didWhat') + topFn('unpackStep') + topFn('progLabel') + topFn('progress') + topFn('buildsNow') + topFn('dlTitle') + topFn('checkedAgo') + topFn('checkAllState') + topBlock('CHECK_ALL_P') + topConst('checkAllIcon') + topFn('checkAllBtn') + topFn('pageDownloads');
   vm.runInContext(code, c);
   return c.pageDownloads();
 }
@@ -299,7 +302,7 @@ test('no Pause all when only updates held for a build are waiting', () => {
 // The moving download's one line, with the real helpers it uses.
 function lineContext(jobs, library = {}, updates = {}) {
   const c = vm.createContext({ ...helpers, S: { jobs, library, updates }, fmtB: String, pct: () => 0 });
-  vm.runInContext('const DLSPD = { g: [10] };' + topConst('took') + topFn('progLabel') + topFn('dlPhase') + topFn('withNewVer') + topFn('dlTarget') + topFn('dlLine'), c);
+  vm.runInContext('const DLSPD = { g: [10] };' + topConst('took') + topFn('unpackStep') + topFn('progLabel') + topFn('dlPhase') + topFn('withNewVer') + topFn('dlTarget') + topFn('dlLine'), c);
   return c;
 }
 
@@ -316,6 +319,11 @@ test('a first install says Install on its line', () => {
 test('before its bytes come, the line says what the download is doing', () => {
   const c = lineContext({ g: { phase: 'unpack', done: 0, total: 0 } });
   assert.equal(c.dlLine('g'), 'Install · Unpacking');
+});
+
+test('after the bytes, the line names the step the files are at', () => {
+  const c = lineContext({ g: { phase: 'unpack', step: 'swap', done: 0, total: 0 } });
+  assert.equal(c.dlLine('g'), 'Install · Swapping in the new files');
 });
 
 test('an Updates ready row shows the version it goes to in the update blue', () => {
@@ -357,4 +365,9 @@ test('no Built pill when the build was for another version', () => {
 
 test('no Built pill on a game that never built after an update', () => {
   assert.doesNotMatch(desktopPage(BUILT_HIST, {}), /scan-pill built/);
+});
+
+test('the Downloads header has Check for Updates, with when the games were last looked at', () => {
+  const html = desktopPage([], {}, { updLookedAt: Date.now() - 3 * 60e3 });
+  assert.match(html, /<div class="head">.*<div class="dl-checkall"><button type="button" class="btn sm" data-act="check-all">.*<span>Check for Updates<\/span>.*<\/button><small>Checked 3 min ago<\/small><\/div><\/div>/s);
 });

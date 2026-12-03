@@ -774,7 +774,7 @@ async fn do_install(app: &AppHandle, st: &App, id: &str, dir: Option<PathBuf>, t
 
     // Unpacked beside the game's folder first: a full drive or a bad download stops here, with the
     // game untouched.
-    report(Progress::new(id, "unpack", 0, 0));
+    report(Progress::step(id, "unpack"));
     let staging = home.join(".staging").join(folder_name(id));
     let staged = match stage_release(&got.file, &staging, &asset.name).await {
         // On Linux a game plays only from a plain folder, and its AppImage didn't unpack: the
@@ -786,7 +786,7 @@ async fn do_install(app: &AppHandle, st: &App, id: &str, dir: Option<PathBuf>, t
             let _ = std::fs::remove_file(&got.file);
             asset = tarball;
             got = install::download(&st.http, &asset, &home.join(".downloads"), id, cancel.clone(), &report).await?;
-            report(Progress::new(id, "unpack", 0, 0));
+            report(Progress::step(id, "unpack"));
             stage_release(&got.file, &staging, &asset.name).await?
         }
         other => other?,
@@ -821,6 +821,7 @@ async fn do_install(app: &AppHandle, st: &App, id: &str, dir: Option<PathBuf>, t
     // All of the new release in, or none of it (see swap). An update the launcher was closed in the
     // middle of is settled first.
     let gone = dropped.len();
+    report(Progress::step(id, if prev.is_some() { "swap" } else { "place" }));
     let (t2, files2, sha, record) = (target.clone(), files.clone(), got.sha256.clone(), prev.clone());
     let update = tokio::task::spawn_blocking(move || {
         if let Some(what) = swap::recover(&t2, record.as_ref()) {
@@ -837,6 +838,7 @@ async fn do_install(app: &AppHandle, st: &App, id: &str, dir: Option<PathBuf>, t
         trail::note(format!("Install {id}: {gone} files of {} that {tag_got} no longer has, taken away", p.tag));
     }
     if !kept.is_empty() {
+        report(Progress::step(id, "settings"));
         if let Some(prof) = profile::find(&target, &tag_got, &entry) {
             prof.restore(&target, &kept);
         }
@@ -938,6 +940,9 @@ async fn do_install(app: &AppHandle, st: &App, id: &str, dir: Option<PathBuf>, t
     // and the next start keeps the ones the saved library has.
     match st.try_save() {
         Ok(()) => {
+            if prev.is_some() {
+                report(Progress::step(id, "tidy"));
+            }
             let _ = tokio::task::spawn_blocking(move || update.finish()).await;
         }
         Err(e) => {
@@ -4838,6 +4843,12 @@ pub(crate) fn appimage_root(exe: &Path, install: &Path) -> Option<PathBuf> {
 /// folder. APPIMAGE is never set: there's no AppImage file anymore.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn appimage_vars(exe: &Path, install: &Path, pc_libs: Option<std::ffi::OsString>) -> Vec<(&'static str, std::ffi::OsString)> {
+    // These describe a Linux program inside an unpacked AppImage, and a Windows program is never
+    // one. Under Proton they'd only reach umu-run, Wine or Proton: host programs that must not load
+    // the AppImage's libraries (fefw-recomp's Ubuntu libzstd stopped umu-run's Python, #974).
+    if crate::proton::is_windows_program(exe) {
+        return vec![];
+    }
     let apprun = exe.file_name().is_some_and(|n| n == "AppRun");
     let root = if apprun { exe.parent().map(Path::to_path_buf) } else { appimage_root(exe, install) };
     let Some(root) = root else { return vec![] };
@@ -13899,6 +13910,40 @@ mod tests {
         assert_eq!(var(&vars, "APPDIR"), Some(d.clone()));
         assert_eq!(var(&vars, "OWD"), Some(d.join("usr/bin")));
         assert!(var(&vars, "ARGV0").is_none());
+    }
+
+    /// fefw-recomp's layout: an AppImage (for its setup step) unpacked at the top of the game's
+    /// folder, its libraries in usr/lib, and the Windows program it plays beside it.
+    fn appimage_beside_a_windows_program(name: &str) -> PathBuf {
+        let d = fresh_dir(name);
+        std::fs::write(d.join("AppRun"), "#!/bin/sh\n").unwrap();
+        std::fs::create_dir_all(d.join("usr/lib")).unwrap();
+        std::fs::create_dir_all(d.join("usr/bin")).unwrap();
+        std::fs::write(d.join("usr/bin/game"), "").unwrap();
+        for p in ["game.exe", "game.bat", "Game.EXE"] {
+            std::fs::write(d.join(p), "").unwrap();
+        }
+        d
+    }
+
+    #[test]
+    fn a_windows_program_beside_an_unpacked_appimage_gets_nothing_of_it() {
+        let d = appimage_beside_a_windows_program("appimage-vars-windows");
+        for p in ["game.exe", "game.bat", "Game.EXE"] {
+            assert!(appimage_vars(&d.join(p), &d, Some("/pc/lib".into())).is_empty(), "{p}");
+        }
+    }
+
+    #[test]
+    fn a_linux_program_beside_a_windows_one_still_gets_the_appimages_vars() {
+        let d = appimage_beside_a_windows_program("appimage-vars-windows-linux");
+        let vars = appimage_vars(&d.join("usr/bin/game"), &d, None);
+        assert_eq!(var(&vars, "APPDIR"), Some(d.clone()));
+        assert_eq!(var(&vars, "OWD"), Some(d.join("usr/bin")));
+        assert_eq!(var(&vars, "LD_LIBRARY_PATH"), Some(d.join("usr/lib")));
+        let vars = appimage_vars(&d.join("AppRun"), &d, None);
+        assert_eq!(var(&vars, "ARGV0"), Some(d.join("AppRun")));
+        assert!(var(&vars, "LD_LIBRARY_PATH").is_none());
     }
 
     #[test]
