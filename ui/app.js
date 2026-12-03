@@ -8548,6 +8548,28 @@ function romConsole(r) {
 const romGameOf = (r) => (S.romGames || {})[r.path] || null;
 // Every recomp of a game: a copy of the game serves them all, not just the one it was matched for.
 const recompsOfGame = (g) => (S.cat.apps || []).filter((a) => a.origin === g.console && String(a.game || '').trim().toLowerCase() === g.game.toLowerCase());
+// A row's recomps as one pill, not their names (they're mostly the game's own): how many, opening
+// the game's page at the version you'd play (installed, else the recommended one). Each one's name
+// and maker are in its hover.
+function romRecompsPill(recs) {
+  if (!recs.length) return `<span class="rm-none">${esc(t('No recomp found'))}</span>`;
+  const group = verGroup(recs[0]);
+  const among = group ? recs.filter((a) => group.list.includes(a)) : [];
+  const lead = among.length ? leadOf(group, among) : recs[0];
+  const names = recs.map((a) => [a.name, (devOf(a) || {}).name || a.author].filter(Boolean).join(' · ')).join('\n');
+  return `<button type="button" class="rm-pair" data-act="rom-recomps" data-id="${esc(lead.id)}" data-n="${recs.length}" title="${esc(names)}">${esc(tn(recs.length, '1 recomp', '{n} recomps'))}</button>`;
+}
+// A row's recomps pill: the game's page at `id` (the version you'd play), and with more than one
+// recomp the versions menu opened on it, so picking another is one press away.
+async function openRomRecomps(id, n) {
+  go('game', id);
+  if (n < 2) return;
+  for (let i = 0; i < 40; i++) {
+    const pill = document.querySelector(`.ver-pill[data-act="ver-menu"][data-id="${CSS.escape(id)}"]`);
+    if (pill) return verMenu(pill);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
 // The recomps the launcher paired with this file, before rom_games has answered.
 const romRecomps = (r) => Object.entries(S.owned || {}).filter(([, f]) => f && f.path === r.path).map(([id]) => byId(id) || { id, name: id });
 async function loadRomGames() {
@@ -8727,7 +8749,7 @@ function pageRoms() {
     // The game first, then its updates and DLC.
     const copies = g.copies.slice().sort((a, b) => (romPart(a).kind !== 'game') - (romPart(b).kind !== 'game') || (romPart(a).disc || 0) - (romPart(b).disc || 0));
     const recs = g.game ? recompsOfGame(g.game) : uniq(copies.flatMap(romRecomps).map((a) => a.id)).map((id) => byId(id) || { id, name: id });
-    const paired = recs.length ? recs.map((a) => `<button type="button" class="rm-pair" data-act="open" data-id="${esc(a.id)}" title="${esc(a.name)}">${esc(a.name)}</button>`).join('') : `<span class="rm-none">${esc(t('No recomp found'))}</span>`;
+    const paired = romRecompsPill(recs);
     // How the game was told, when it wasn't by the file itself: the player's word, or its name only.
     const hows = copies.map((r) => (romGameOf(r) || {}).how);
     const how = hows.includes('player') ? t('Paired by you') : g.game && !hows.includes('matched') ? t('Matched by name') : '';
@@ -10717,6 +10739,7 @@ async function act(el, e) {
     case 'rom-settings': return setSection('library');
     case 'rom-id': { const row = (S.romRows || [])[Number(el.dataset.i)]; return row && romIdentify(row); }
     case 'rom-bug': S.reportArea = 'ROM Manager'; return setSection('report');
+    case 'rom-recomps': return openRomRecomps(id, Number(el.dataset.n) || 1);
     case 'rom-con': S.romCon = el.dataset.k; S.romConPicked = true; return render(true);
     case 'rom-allcons': S.romAllCons = !S.romAllCons; return render(true);
     case 'rom-emus': return emuFolders();
