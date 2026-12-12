@@ -150,7 +150,9 @@
         src.start();
       }).catch(() => {});
     } catch (e) { /* no sound is fine */ }
-  };
+  };  // The phone's Big Picture (phone.js) plays the same sounds, under the same Sounds switch.
+  window.tvSfx = sfx;
+
 
   // ---------- the stage ----------
   // A bigger stage makes everything smaller on screen.
